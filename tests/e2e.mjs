@@ -28,6 +28,7 @@ const CMD = opt('cmd', 'yt-dlp -f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ');
 const PORT = Number(opt('port', 8790));
 const TIMEOUT = Number(opt('timeout', 300)) * 1000;
 const NO_BRIDGE = args.includes('--no-bridge');
+const EMBEDDED = args.includes('--embedded'); // emulate an installed userscript
 const APP = `http://localhost:${PORT}/`;
 
 fs.mkdirSync(OUT, { recursive: true });
@@ -52,13 +53,19 @@ async function waitForServer() {
   const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
   const browser = await chromium.launch(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {});
   const ctx = await browser.newContext({ ignoreHTTPSErrors: !!proxy, acceptDownloads: true });
-  await ctx.addInitScript((ch) => {
+  await ctx.addInitScript(([ch, embedded]) => {
     if (location.hostname === 'localhost') {
       const s = JSON.parse(localStorage.getItem('ytdlp-web-settings') || '{}');
-      s.channel = ch; s.autoSave = true;
+      s.channel = ch; s.autoSave = true; s.embedBridge = embedded;
       localStorage.setItem('ytdlp-web-settings', JSON.stringify(s));
     }
-  }, CHANNEL);
+  }, [CHANNEL, EMBEDDED]);
+  if (EMBEDDED) {
+    // What a userscript manager does: run the bridge inside youtube.com/robots.txt#ytdlp-bridge frames.
+    const code = fs.readFileSync(path.join(ROOT, 'web/bridge.js'), 'utf8')
+      .replaceAll('__APP_ORIGIN__', new URL(APP).origin).replaceAll('__APP_URL__', APP);
+    await ctx.addInitScript({ content: `if (location.href.startsWith('https://www.youtube.com/robots.txt') && location.hash === '#ytdlp-bridge') {\n${code}\n}` });
+  }
   const page = await ctx.newPage();
   const log = [];
   page.on('console', (m) => { if (m.type() === 'error') console.error('[page console]', m.text()); });
@@ -73,7 +80,10 @@ async function waitForServer() {
   console.log(`runtime: ${runtime} | channel: ${channel} | boot ${((Date.now() - t0) / 1000).toFixed(1)} s`);
   if (await page.locator('#run').isDisabled()) throw new Error('runtime failed: ' + await page.textContent('#out'));
 
-  if (!NO_BRIDGE) {
+  if (EMBEDDED) {
+    await page.waitForSelector('#st-bridge.ok', { timeout: 20000 });
+    console.log('bridge:', await page.textContent('#st-bridge span'));
+  } else if (!NO_BRIDGE) {
     const [popup] = await Promise.all([ctx.waitForEvent('page'), page.click('#open-bridge')]);
     await popup.waitForLoadState('domcontentloaded');
     console.log('bridge tab:', popup.url());

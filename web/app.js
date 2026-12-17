@@ -17,7 +17,7 @@ const CONFIG = {
 
 /* ------------------------------------------------------------ settings */
 const settings = Object.assign({
-  routePages: 'proxy', channel: 'auto', autoSave: true, shareLogin: false,
+  routePages: 'proxy', channel: 'auto', autoSave: true, shareLogin: false, embedBridge: false,
 }, JSON.parse(localStorage.getItem('ytdlp-web-settings') || '{}'));
 function saveSettings() { localStorage.setItem('ytdlp-web-settings', JSON.stringify(settings)); }
 
@@ -67,9 +67,10 @@ function pill(id, text, state) {
 const bridge = new Bridge();
 bridge.addEventListener('change', () => {
   if (bridge.connected) {
-    pill('#st-bridge', bridge.login ? 'connected (your login)' : 'connected', 'ok');
+    const how = bridge.embedded ? 'userscript' : bridge.login ? 'tab, your login' : 'tab';
+    pill('#st-bridge', `connected (${how})`, 'ok');
     $('#bridge-setup').classList.add('connected');
-    term.sys('[bridge] YouTube bridge connected' + (bridge.login ? ' (sharing your YouTube login)' : ''));
+    term.sys(`[bridge] YouTube bridge connected via ${bridge.embedded ? 'userscript (hidden frame)' : 'bridge tab'}` + (bridge.login ? ', sharing your YouTube login' : ''));
   } else {
     pill('#st-bridge', 'not connected', 'warn');
     $('#bridge-setup').classList.remove('connected');
@@ -108,6 +109,13 @@ async function setupBridgeLinks() {
     '}',
   ].join('\n');
   $('#userscript').href = URL.createObjectURL(new Blob([userscript], { type: 'text/javascript' }));
+  $('#userscript').addEventListener('click', () => {
+    // Once the userscript is installed, a hidden frame can connect automatically.
+    settings.embedBridge = true;
+    saveSettings();
+    $('#embed-bridge').checked = true;
+    term.sys('[bridge] after installing the userscript, reload this page: the bridge then connects by itself.');
+  });
   $('#open-bridge').addEventListener('click', () => {
     if (!bridge.open()) term.sys('[bridge] the popup was blocked; allow popups for this site or open ' + BRIDGE_PAGE, 'warn');
   });
@@ -226,9 +234,14 @@ function onWorkerMessage(ev) {
     case 'files':
       renderFiles(m.files);
       break;
-    case 'file-data': {
+    case 'file-chunk': {
       const w = fileWaiters.get(m.id);
-      if (w) { fileWaiters.delete(m.id); w(m.data); }
+      if (w) w.parts.push(m.data);
+      break;
+    }
+    case 'file-end': {
+      const w = fileWaiters.get(m.id);
+      if (w) { fileWaiters.delete(m.id); w.resolve({ parts: w.parts, size: m.size }); }
       break;
     }
     case 'fatal':
@@ -259,13 +272,16 @@ function fmtSize(n) {
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return `${n.toFixed(i ? 2 : 0)} ${u[i]}`;
 }
+/** Resolves to {parts: Uint8Array[], size}. */
 function readFile(path) {
   const id = ++fileSeq;
-  return new Promise((resolve) => { fileWaiters.set(id, resolve); worker.postMessage({ type: 'read-file', id, path }); });
+  return new Promise((resolve) => { fileWaiters.set(id, { parts: [], resolve }); worker.postMessage({ type: 'read-file', id, path }); });
 }
 async function saveFile(path) {
-  const data = await readFile(path);
-  const url = URL.createObjectURL(new Blob([data], { type: guessType(path) }));
+  const { parts, size } = await readFile(path);
+  const blob = new Blob(parts, { type: guessType(path) });
+  parts.length = 0;
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = basename(path);
@@ -273,7 +289,7 @@ async function saveFile(path) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 120000);
-  term.sys(`[files] saved ${basename(path)} (${fmtSize(data.byteLength)})`);
+  term.sys(`[files] saved ${basename(path)} (${fmtSize(size)})`);
 }
 function guessType(p) {
   const ext = p.split('.').pop().toLowerCase();
@@ -352,6 +368,9 @@ async function main() {
   $('#channel-pref').value = settings.channel;
   $('#auto-save').checked = settings.autoSave;
   $('#share-login').checked = settings.shareLogin;
+  $('#embed-bridge').checked = settings.embedBridge;
+  $('#embed-bridge').onchange = (e) => { settings.embedBridge = e.target.checked; saveSettings(); if (e.target.checked) bridge.embed(); };
+  if (settings.embedBridge) bridge.embed();
   $('#route-pages').onchange = (e) => { settings.routePages = e.target.value; saveSettings(); };
   $('#channel-pref').onchange = (e) => { settings.channel = e.target.value; saveSettings(); term.sys('[sync] reload the page to switch channel'); };
   $('#auto-save').onchange = (e) => { settings.autoSave = e.target.checked; saveSettings(); };
@@ -391,7 +410,8 @@ async function main() {
       worker.addEventListener('message', done);
       startRun(cmd);
     }),
-    readFile, bridge, host,
+    readFile: async (p) => { const { parts } = await readFile(p); return new Uint8Array(await new Blob(parts).arrayBuffer()); },
+    bridge, host,
   };
 }
 

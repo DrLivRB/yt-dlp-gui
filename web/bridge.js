@@ -22,6 +22,10 @@
   var APP_URL = '__APP_URL__';
   var PROTO = 1;
   var CHUNK = 4 * 1024 * 1024;
+  /* Embedded: the app put robots.txt in a hidden iframe and a userscript runs
+     this inside it. Parent<->iframe messaging is unaffected by COOP. Third-party
+     cookies are partitioned there, so "use my login" needs the top-level tab. */
+  var EMBEDDED = window.parent !== window;
 
   if (location.origin !== 'https://www.youtube.com') {
     alert('yt-dlp-web bridge: open https://www.youtube.com/robots.txt and run the bookmarklet there.');
@@ -32,6 +36,7 @@
     return;
   }
 
+  function start() {
   var ALLOWED_HOSTS = [
     /^(?:[a-z0-9-]+\.)*youtube\.com$/,
     /^(?:[a-z0-9-]+\.)*youtube-nocookie\.com$/,
@@ -68,8 +73,8 @@
   }
 
   function announce() {
-    send({ type: 'hello', version: PROTO, login: useLogin, ua: navigator.userAgent });
-    ui.focus();
+    send({ type: 'hello', version: PROTO, login: useLogin, embedded: EMBEDDED, ua: navigator.userAgent });
+    if (!EMBEDDED) ui.focus();
   }
 
   function handleFetch(m) {
@@ -183,6 +188,7 @@
     box.onchange = function () { useLogin = box.checked; announce(); ui.update(); };
     label.appendChild(box);
     label.appendChild(document.createTextNode(' Use my YouTube login (sends this browser\'s youtube.com cookies with bridge requests). Leave off unless you need age-restricted, private or members-only videos.'));
+    if (EMBEDDED) label.style.display = 'none';
     var note = document.createElement('p');
     note.textContent = 'Keep this tab open while downloading. It only relays requests to YouTube/Google hosts for ' + APP_ORIGIN + ' and shows everything it does below.';
     note.style.color = '#555';
@@ -208,7 +214,9 @@
   }
 
   function connectToApp(userAction) {
-    if (window.opener && !window.opener.closed && !userAction) {
+    if (EMBEDDED) {
+      peer = window.parent;
+    } else if (window.opener && !window.opener.closed && !userAction) {
       peer = window.opener;
     } else if (!peer || peer.closed || userAction) {
       /* No opener (e.g. the user opened robots.txt by hand): open the app and
@@ -230,4 +238,8 @@
   setInterval(function () {
     if (connected && (!peer || peer.closed)) { connected = false; ui.update(); }
   }, 2000);
+  }
+
+  if (document.body) start();
+  else document.addEventListener('DOMContentLoaded', start, { once: true });
 })();

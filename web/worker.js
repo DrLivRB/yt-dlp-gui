@@ -203,8 +203,20 @@ self.onmessage = async (ev) => {
         post({ type: 'files', files: listFiles() });
         break;
       case 'read-file': {
-        const data = pyodide.FS.readFile(m.path);
-        post({ type: 'file-data', id: m.id, path: m.path, data }, [data.buffer]);
+        // Stream in slices so a large file is never copied whole into the JS heap.
+        const SLICE = 16 * 1024 * 1024;
+        const stream = pyodide.FS.open(m.path, 'r');
+        try {
+          const size = pyodide.FS.stat(m.path).size;
+          for (let pos = 0; pos < size; pos += SLICE) {
+            const buf = new Uint8Array(Math.min(SLICE, size - pos));
+            pyodide.FS.read(stream, buf, 0, buf.length, pos);
+            post({ type: 'file-chunk', id: m.id, data: buf }, [buf.buffer]);
+          }
+          post({ type: 'file-end', id: m.id, size });
+        } finally {
+          pyodide.FS.close(stream);
+        }
         break;
       }
       case 'delete-file':

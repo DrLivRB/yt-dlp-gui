@@ -178,7 +178,9 @@ export class Bridge extends EventTarget {
   constructor() {
     super();
     this.win = null;
+    this.frame = null;
     this.connected = false;
+    this.embedded = false;
     this.login = false;
     this.ua = '';
     this.seq = 0;
@@ -194,9 +196,22 @@ export class Bridge extends EventTarget {
     return !!w;
   }
 
-  _send(msg, transfer) {
+  /** Hidden iframe for users with the userscript: connects with no clicks. */
+  embed() {
+    if (this.frame) return;
+    const f = document.createElement('iframe');
+    f.src = BRIDGE_PAGE;
+    f.title = 'YouTube bridge (userscript)';
+    f.referrerPolicy = 'no-referrer';
+    f.style.cssText = 'position:absolute;width:1px;height:1px;border:0;opacity:0;pointer-events:none;left:-9999px';
+    f.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(f);
+    this.frame = f;
+  }
+
+  _send(msg, transfer, win = this.win) {
     msg.ytdlpBridge = 1;
-    this.win.postMessage(msg, BRIDGE_ORIGIN, transfer || []);
+    win.postMessage(msg, BRIDGE_ORIGIN, transfer || []);
   }
 
   _setConnected(v) {
@@ -211,6 +226,7 @@ export class Bridge extends EventTarget {
 
   _checkAlive() {
     if (this.connected && (!this.win || this.win.closed)) this._setConnected(false);
+    if (this.frame && !this.frame.isConnected) this.frame = null;
   }
 
   _onMessage(ev) {
@@ -218,16 +234,22 @@ export class Bridge extends EventTarget {
     const m = ev.data;
     if (!m || m.ytdlpBridge !== 1) return;
     if (m.type === 'hello') {
+      // A top-level bridge tab wins over the embedded frame (it can use the login).
+      if (this.connected && this.win !== ev.source && !this.embedded && m.embedded && !this.win.closed) {
+        this._send({ type: 'hello-ack' }, null, ev.source);
+        return;
+      }
       this.win = ev.source;
       this.login = !!m.login;
+      this.embedded = !!m.embedded;
       this.ua = m.ua || '';
       this._send({ type: 'hello-ack' });
-      if (this.connected) this.dispatchEvent(new Event('change')); // login state may have changed
+      if (this.connected) this.dispatchEvent(new Event('change')); // login/window may have changed
       else this._setConnected(true);
       return;
     }
-    if (ev.source !== this.win) return;
     const r = this.reqs.get(m.id);
+    if (r && r.win !== ev.source) return; // replies only count from the window we asked
     if (m.type === 'pong' || m.type === 'cookies') { if (r) { this.reqs.delete(m.id); r.resolveValue(m); } return; }
     if (!r) return;
     switch (m.type) {
@@ -247,10 +269,11 @@ export class Bridge extends EventTarget {
     return new Promise((resolve, reject) => {
       let settled = false;
       const entry = {
+        win: this.win,
         body,
         onHead: (m) => {
           settled = true;
-          resolve({ status: m.status, statusText: m.statusText, url: m.url || req.url, headers: m.headers, route: 'bridge', body, abort: () => this._send({ type: 'abort', id }) });
+          resolve({ status: m.status, statusText: m.statusText, url: m.url || req.url, headers: m.headers, route: 'bridge', body, abort: () => { if (!entry.win.closed) this._send({ type: 'abort', id }, null, entry.win); } });
         },
         fail: (err) => { if (!settled) { settled = true; reject(err); } body.fail(err); },
       };
@@ -264,7 +287,7 @@ export class Bridge extends EventTarget {
     if (!this.connected) return Promise.reject(new NetError('bridge not connected'));
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      this.reqs.set(id, { resolveValue: (m) => resolve(m.cookies || ''), fail: reject, body: new ByteQueue() });
+      this.reqs.set(id, { win: this.win, resolveValue: (m) => resolve(m.cookies || ''), fail: reject, body: new ByteQueue() });
       this._send({ type: 'cookies', id });
       setTimeout(() => { if (this.reqs.delete(id)) reject(new NetError('bridge did not answer')); }, 5000);
     });
