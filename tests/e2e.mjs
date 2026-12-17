@@ -77,8 +77,11 @@ async function waitForServer() {
     const [popup] = await Promise.all([ctx.waitForEvent('page'), page.click('#open-bridge')]);
     await popup.waitForLoadState('domcontentloaded');
     console.log('bridge tab:', popup.url());
-    const src = fs.readFileSync(path.join(ROOT, 'web/bridge.js'), 'utf8')
-      .replaceAll('__APP_ORIGIN__', new URL(APP).origin).replaceAll('__APP_URL__', APP);
+    // Run exactly what the user would drag to the bookmarks bar.
+    const href = await page.getAttribute('#bookmarklet', 'href');
+    if (!href || !href.startsWith('javascript:')) throw new Error('bookmarklet link not generated');
+    const src = decodeURIComponent(href.slice('javascript:'.length));
+    console.log(`bookmarklet: ${href.length} chars`);
     await popup.evaluate(src); // == clicking the bookmarklet
     await page.waitForSelector('#st-bridge.ok', { timeout: 15000 });
     console.log('bridge:', await page.textContent('#st-bridge span'));
