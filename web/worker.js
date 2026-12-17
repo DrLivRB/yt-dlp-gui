@@ -37,6 +37,31 @@ function decodeFrame(buf) {
   return { header, data };
 }
 
+/* ---- ffmpeg: move files between Pyodide's FS and the page without touching Python ---- */
+function ffmpegRequest(metaJson) {
+  const meta = JSON.parse(metaJson);
+  const parts = (meta.inputs || []).map((inp) => pyodide.FS.readFile(inp.path));
+  let size = 0;
+  parts.forEach((p, i) => { meta.inputs[i].size = p.byteLength; size += p.byteLength; });
+  const data = new Uint8Array(size);
+  let off = 0;
+  for (const p of parts) { data.set(p, off); off += p.byteLength; }
+  return { metaJson: JSON.stringify(meta), data };
+}
+function ffmpegResponse(res) {
+  if (!res.meta || res.meta.startsWith('{"error"')) return res;
+  const meta = JSON.parse(res.meta);
+  const data = res.data ? new Uint8Array(res.data.buffer || res.data, res.data.byteOffset || 0, res.data.byteLength) : new Uint8Array(0);
+  let off = 0;
+  for (const out of meta.outputs || []) {
+    if (out.size == null) continue;
+    pyodide.FS.writeFile(out.path, data.subarray(off, off + out.size));
+    off += out.size;
+  }
+  delete meta.outputs;
+  return { meta: JSON.stringify(meta), data: null };
+}
+
 /* ---- the object Python sees as js.ytdlpHost ---- */
 self.ytdlpHost = {
   mode: 'jspi',
@@ -44,14 +69,22 @@ self.ytdlpHost = {
     post({ type: 'notify', kind, payload: JSON.parse(payloadJson) });
   },
   async callAsync(op, metaJson, data) {
-    let res = await hostRoundTrip(op, metaJson, data);
+    if (op === 'ffmpeg') {
+      const req = ffmpegRequest(metaJson);
+      return ffmpegResponse(await self.ytdlpHost.callAsync('ffmpeg_run', req.metaJson, req.data));
+    }
+    let res = await hostRoundTrip(op === 'ffmpeg_run' ? 'ffmpeg' : op, metaJson, data);
     while (res.meta && res.meta.startsWith('{"__pending"')) {
       res = await hostRoundTrip('__wait', res.meta, null);
     }
     return res;
   },
   callSync(op, metaJson, data) {
-    let res = syncRoundTrip(op, metaJson, data);
+    if (op === 'ffmpeg') {
+      const req = ffmpegRequest(metaJson);
+      return ffmpegResponse(self.ytdlpHost.callSync('ffmpeg_run', req.metaJson, req.data));
+    }
+    let res = syncRoundTrip(op === 'ffmpeg_run' ? 'ffmpeg' : op, metaJson, data);
     // The page answers long operations with {"__pending": token}; poll until done.
     // (Keeps each service-worker fetch event short-lived.)
     while (res.meta && res.meta.startsWith('{"__pending"')) {

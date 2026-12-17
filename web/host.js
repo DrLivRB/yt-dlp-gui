@@ -217,9 +217,14 @@ export class Host {
     return { meta: { cookies } };
   }
 
+  async op_ffmpeg_info() {
+    if (!this.ffmpeg) return { meta: { available: false } };
+    return { meta: await this.ffmpeg.info() };
+  }
+
   async op_ffmpeg(meta, data) {
     if (!this.ffmpeg) throw new NetError('ffmpeg.wasm is not available on this site', 'error');
-    return this.ffmpeg.exec(meta, data);
+    return this.ffmpeg.exec(meta, data || new Uint8Array(0));
   }
 }
 

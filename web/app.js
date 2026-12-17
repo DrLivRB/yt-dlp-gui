@@ -1,6 +1,7 @@
 /* yt-dlp-web page logic: UI, worker wiring, sync channel, bridge setup. */
 import { Bridge, BRIDGE_PAGE } from './net.js';
 import { Host } from './host.js';
+import { FFmpegHost } from './ffmpeg.js';
 
 const $ = (sel) => document.querySelector(sel);
 const BASE = new URL('./', location.href);
@@ -117,6 +118,7 @@ const host = new Host({
   bridge, settings, proxyURL: CONFIG.proxyURL,
   log: (msg, cls) => term.sys(msg, cls === 'warn' ? 'warn' : 'sys'),
 });
+host.ffmpeg = new FFmpegHost(CONFIG.ffmpegURL, (msg) => term.sys(msg));
 window.ytdlpWebHost = host; // handy for debugging from devtools
 
 const enc = new TextEncoder();
