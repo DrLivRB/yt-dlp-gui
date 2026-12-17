@@ -15,7 +15,7 @@ ranges, in Chromium and Firefox.
 - For YouTube the server only has to **host the static files**; this was
   verified with the proxy switched off.
 - A small capped proxy, which refuses media, is optional. It helps other sites
-  whose pages lack CORS.
+  whose pages lack CORS: they are fetched by the server, but their media never is.
 
 > What doesn't work, and why: **[docs/SHORTCOMINGS.md](docs/SHORTCOMINGS.md)**.
 > How it works, with the measurements behind each decision: **[docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md)**.
@@ -106,6 +106,8 @@ All runs used headless Chromium 158 against live YouTube, through
 | `-f worst -N 10 https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8` | non-YouTube HLS without the bridge: 64 fragments 10 at a time + MPEG-TS fixup |
 
 ## Tests
+
+The end-to-end test needs Node and Playwright (`npm install && npx playwright install chromium firefox`).
 
 ```sh
 python3 -m unittest discover -s tests             # plugin unit tests (fake JS host, vendored yt-dlp)

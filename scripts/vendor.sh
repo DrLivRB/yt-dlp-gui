@@ -3,8 +3,11 @@
 # site can be self-hosted with no CDN at runtime.
 #
 #   scripts/vendor.sh                      # latest yt-dlp release tag, pinned versions below
-#   YTDLP_REF=2026.12.12 scripts/vendor.sh # a specific yt-dlp tag/branch/commit
-#   YTDLP_SRC=~/src/yt-dlp scripts/vendor.sh  # use your own (possibly patched) clone
+#   YTDLP_REF=2026.12.12 scripts/vendor.sh # a specific yt-dlp tag, branch or commit SHA
+#   YTDLP_SRC=~/src/yt-dlp scripts/vendor.sh  # use your own (possibly patched) clone (copied, not modified)
+#
+# yt-dlp-ejs (the JS challenge solver) is pinned by yt-dlp itself; the matching
+# version is read from the yt-dlp source unless EJS_VERSION is set.
 #
 # Produces:
 #   web/vendor/pyodide/          Pyodide runtime (CPython compiled to WebAssembly)
@@ -15,7 +18,6 @@
 set -euo pipefail
 
 PYODIDE_VERSION="${PYODIDE_VERSION:-314.0.8}"
-EJS_VERSION="${EJS_VERSION:-0.9.0}"
 FFMPEG_VERSION="${FFMPEG_VERSION:-0.12.15}"
 FFMPEG_UTIL_VERSION="${FFMPEG_UTIL_VERSION:-0.12.2}"
 FFMPEG_CORE_VERSION="${FFMPEG_CORE_VERSION:-0.12.10}"
@@ -45,16 +47,21 @@ for f in pyodide.mjs pyodide.js pyodide.asm.mjs pyodide.asm.wasm python_stdlib.z
 done
 
 echo "==> yt-dlp"
+SRC="$WORK/yt-dlp"
 if [ -n "${YTDLP_SRC:-}" ]; then
-  SRC="$(cd "$YTDLP_SRC" && pwd)"
+  # Work on a copy so generating lazy_extractors.py doesn't touch your clone.
+  mkdir -p "$SRC" && cp -R "$(cd "$YTDLP_SRC" && pwd)/yt_dlp" "$(cd "$YTDLP_SRC" && pwd)/devscripts" "$SRC/"
 else
   REF="${YTDLP_REF:-}"
   if [ -z "$REF" ]; then
     REF="$(git ls-remote --tags --refs "$YTDLP_REPO" | awk -F/ '{print $3}' | grep -E '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$' | sort -V | tail -1)"
   fi
-  echo "    cloning $YTDLP_REPO @ $REF"
-  git -c advice.detachedHead=false clone -q --depth 1 --branch "$REF" "$YTDLP_REPO" "$WORK/yt-dlp"
-  SRC="$WORK/yt-dlp"
+  echo "    fetching $YTDLP_REPO @ $REF"
+  if printf '%s' "$REF" | grep -qE '^[0-9a-f]{7,40}$'; then
+    git init -q "$SRC" && git -C "$SRC" fetch -q --depth 1 "$YTDLP_REPO" "$REF" && git -C "$SRC" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  else
+    git -c advice.detachedHead=false clone -q --depth 1 --branch "$REF" "$YTDLP_REPO" "$SRC"
+  fi
 fi
 YTDLP_VERSION="$(cd "$SRC" && python3 -c 'import yt_dlp.version as v; print(v.__version__)')"
 ( cd "$SRC" && python3 devscripts/make_lazy_extractors.py >/dev/null )
@@ -69,9 +76,11 @@ with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
 EOF
 )
 echo "    yt-dlp $YTDLP_VERSION"
+EJS_VERSION="${EJS_VERSION:-$(cd "$SRC" && python3 -c 'from yt_dlp.extractor.youtube.jsc._builtin.vendor._info import VERSION; print(VERSION)')}"
 
 echo "==> yt-dlp-ejs $EJS_VERSION"
-python3 -m pip download -q --no-deps --only-binary=:all: "yt-dlp-ejs==$EJS_VERSION" -d "$WORK/ejs"
+python3 -m pip download -q --no-deps --only-binary=:all: "yt-dlp-ejs==$EJS_VERSION" -d "$WORK/ejs" \
+  || { echo "cannot fetch yt-dlp-ejs $EJS_VERSION (required by yt-dlp $YTDLP_VERSION)" >&2; exit 1; }
 cp "$WORK"/ejs/yt_dlp_ejs-*.whl "$OUT/yt-dlp-ejs.zip"
 
 echo "==> ffmpeg.wasm $FFMPEG_VERSION (core $FFMPEG_CORE_VERSION)"

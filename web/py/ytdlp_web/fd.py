@@ -126,7 +126,7 @@ class BrowserHttpFD(HttpFD):
         job = meta['job']
         if concurrency > 1:
             self.to_screen(f'[download] Fetching {"" if exact else "~"}{total} bytes as {meta.get("ranges", "?")} ranges, '
-                           f'{concurrency} at a time (via {meta.get("route", "browser")})')
+                           f'{meta.get("concurrency", concurrency)} at a time (via {meta.get("route", "browser")})')
 
         stream, tmpfilename = self.sanitize_open(tmpfilename, mode)
         self.report_destination(filename)
@@ -226,8 +226,8 @@ def _download_and_append_fragments(self, ctx, fragments, info_dict, **kwargs):
             # Same normalisation yt-dlp's Request applies, so the page's cache keys match.
             items.append({'url': Request(frag['url']).url, 'headers': list(h.items())})
         try:
-            host.call('prefetch', {'items': items, 'concurrency': n})
-            self.to_screen(f'[download] Prefetching {len(items)} fragments, {n} at a time')
+            meta, _ = host.call('prefetch', {'items': items, 'concurrency': n})
+            self.to_screen(f'[download] Prefetching {len(items)} fragments, {meta.get("concurrency", n)} at a time')
         except host.HostError as e:
             self.report_warning(f'fragment prefetch unavailable: {e}')
     saved = self.params.get('concurrent_fragment_downloads')

@@ -61,7 +61,8 @@ Consequences:
     UA-independent, and uses its TV variant. **Verified with `--no-proxy`
     (static hosting only): the target command still gives the byte-identical
     file.**
-  - Firefox honours a page-set User-Agent, so it needs neither.
+  - The bridge never forwards yt-dlp's User-Agent, in any browser: a custom
+    User-Agent would make googlevideo's CORS preflight fail.
 - `--proxy` is rejected: a browser can't use an arbitrary proxy.
 
 ## 3. Other sites
@@ -69,12 +70,26 @@ Consequences:
 - **Pages and APIs** go through the server proxy by default. Sites then see the
   *server's* IP for those requests. You can switch to direct fetches in Settings;
   that only works for sites that send CORS headers.
-- **Media** is always fetched by the browser itself, so the site must send
-  `Access-Control-Allow-Origin`. Many video CDNs do, because web players need it.
-  The Mux HLS test stream was verified end to end. Others don't, and then yt-dlp
-  reports "browser could not read … directly (no CORS permission …)". The proxy
-  will **never** relay media: it is refused by content type, by known media hosts,
-  for any `Range` request, and above 8 MiB.
+- **Media** is fetched by the browser itself, so the site must send
+  `Access-Control-Allow-Origin`.
+  - Many video CDNs do, because web players need it. The Mux HLS test stream
+    was verified end to end.
+  - Others don't, and then yt-dlp reports "browser could not read … directly
+    (no CORS permission …)".
+- **The proxy refuses media:**
+  - by content type;
+  - by sniffing the first bytes (MPEG-TS, MP4/fMP4 boxes, Matroska/WebM, Ogg,
+    FLAC, MP3/ADTS, RIFF), whatever the label;
+  - for known media hosts;
+  - for any `Range` request;
+  - above 8 MiB, measured after decompression.
+- Ranged requests, prefetched fragments, and hosts the proxy has already refused
+  as media go to the site directly first. So after the first refusal, a CDN's
+  fragments no longer touch the proxy.
+- Requests routed through the proxy carry yt-dlp's cookies for that site, as
+  they must; for example the cookies from an uploaded `cookies.txt`.
+  **YouTube/Google credentials are the exception**: the page strips them, and the
+  server drops them too.
 - Sites that bind media URLs to the IP that fetched the page will fail when the
   page came through the proxy. This is the same IP problem as YouTube's, without
   a bridge to fix it.
@@ -86,10 +101,10 @@ Consequences:
 | Area | Desktop | Here |
 |---|---|---|
 | Threads | Thread pools for `-N` on HLS/DASH | Pyodide has no threads. HLS/DASH stay sequential in Python, but the page **prefetches the next `-N` fragments concurrently**, so the parallelism is real (verified: 38 and 64 fragments, 10 at a time). |
-| `-N` on single-file https formats | Ignored; 10 MiB chunks one after another | Used: the file is split into `-N` concurrent ranges (verified: format 18 as 10 ranges). The output is **byte-identical** to desktop. |
+| `-N` on single-file https formats | Ignored; 10 MiB chunks one after another | Used: the file is split into `-N` concurrent ranges (verified: format 18 as 10 ranges). The output is **byte-identical** to desktop. The page caps `-N` at 32 and prints the effective value. |
 | Subprocesses | ffmpeg, aria2c, `--exec`, JS runtimes | Only ffmpeg/ffprobe are emulated (ffmpeg.wasm). `--exec`, external downloaders, `--cookies-from-browser`, keyrings and `-U` don't work. |
 | JS challenges | deno/node/bun/quickjs | The browser's own engine runs the same yt-dlp-ejs solver in a throwaway sandbox worker with network APIs stubbed out. Script hashes are still verified. |
-| Files | Your disk | The tab's WebAssembly memory (Pyodide MEMFS). Practical ceiling is roughly 1–2 GB of downloads per tab (the wasm32 heap tops out at 4 GB and saving needs a second copy). Reloading the tab discards them. Save them with the Save button or auto-save. |
+| Files | Your disk | In memory: Pyodide's MEMFS keeps each file as a JS typed array in the worker, regrown with a copy as it grows. Saving builds a Blob from 16 MiB slices. Practical ceiling is roughly 1–2 GB of downloads per tab, depending on the browser's per-tab memory limit. Reloading the tab discards them. Save them with the Save button or auto-save. |
 | Cache | `~/.cache/yt-dlp` persists | In memory only. The player JS is fetched again each session (a few hundred ms). |
 | Config files | `yt-dlp.conf` etc. | None. Put options on the command line, or upload a file and use `--config-locations /uploads/x.conf`. |
 | Live streams | ffmpeg or websocket downloaders | **Not supported.** They need FFmpegFD or threads. |
@@ -108,9 +123,10 @@ Consequences:
   libopus, libvorbis, flac, alac, pcm, libx264, libx265, libvpx (VP8/VP9),
   libtheora, mjpeg, png, libwebp.
 - **No AV1 encoder.** AV1 *streams* can still be copied and merged.
-- Every input and output is copied into ffmpeg.wasm's own memory, so a merge
-  needs roughly 2–3× the file size in RAM. Large 4K merges can fail on low-memory
-  machines. The wasm heap is released after jobs over 96 MB.
+- Every input and output is copied between Pyodide's file system, the page and
+  ffmpeg.wasm's memory. A merge transiently needs about **5–6× the input size** in
+  RAM. Large 4K merges can fail on low-memory machines. The ffmpeg.wasm instance
+  is discarded after jobs over 96 MB and after any failed job.
 - Re-encoding (`--recode-video`, `-x` to another codec) is many times slower
   than native.
 

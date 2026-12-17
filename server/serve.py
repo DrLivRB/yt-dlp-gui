@@ -66,6 +66,27 @@ MEDIA_CONTENT_TYPES = {
     'application/vnd.yt-ump',  # YouTube SABR/UMP stream
 }
 
+def looks_like_media(head: bytes) -> bool:
+    """Recognise audio/video payloads by their first bytes, whatever Content-Type says."""
+    if len(head) >= 377 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47:
+        return True  # MPEG-TS packets
+    if len(head) >= 8 and head[4:8] in (b'ftyp', b'moof', b'styp', b'sidx', b'mdat', b'moov', b'emsg'):
+        return True  # ISO BMFF (mp4/m4a/m4s/cmaf)
+    signatures = (
+        b'\x1a\x45\xdf\xa3',  # Matroska / WebM
+        b'OggS', b'fLaC', b'ID3', b'FLV\x01',
+        b'RIFF',              # WAV/AVI
+        b'#!AMR', b'.RMF',
+    )
+    if head.startswith(signatures):
+        return True
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xF6) == 0xF0:
+        return True  # AAC ADTS
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0 and (head[1] & 0x06) and head[1] not in (0xFE, 0xFF):
+        return True  # MPEG audio (mp3) frame sync (but not a UTF-16 byte-order mark)
+    return False
+
+
 HOP_BY_HOP = {
     'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
     'te', 'trailers', 'transfer-encoding', 'upgrade', 'host', 'content-length',
@@ -174,6 +195,56 @@ class _NoErrors(urllib.request.HTTPErrorProcessor):
     https_response = http_response
 
 
+class _Decoder:
+    """Streaming gzip/deflate decoder that refuses to expand past the cap."""
+
+    def __init__(self, encoding: str, cap: int):
+        self.cap = cap
+        self.out = 0
+        encs = [e.strip() for e in encoding.split(',') if e.strip() and e.strip() != 'identity']
+        if len(encs) > 1:
+            raise ProxyRefused(502, f'unsupported content-encoding chain {encoding!r}')
+        enc = encs[0] if encs else ''
+        if enc in ('gzip', 'x-gzip'):
+            self.z = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif enc == 'deflate':
+            self.z = zlib.decompressobj(zlib.MAX_WBITS)  # zlib wrapper; raw deflate retried below
+            self.raw_fallback = True
+        elif enc == '':
+            self.z = None
+        else:
+            raise ProxyRefused(502, f'unsupported content-encoding {enc!r}')
+        self.started = False
+
+    def _account(self, data: bytes) -> bytes:
+        self.out += len(data)
+        if self.out > self.cap:
+            raise ProxyRefused(413, f'decompressed body exceeds proxy cap of {self.cap} bytes')
+        return data
+
+    def feed(self, chunk: bytes) -> bytes:
+        if self.z is None:
+            return chunk
+        try:
+            data = self.z.decompress(chunk, self.cap - self.out + 1)
+        except zlib.error:
+            if getattr(self, 'raw_fallback', False) and not self.started:
+                self.z = zlib.decompressobj(-zlib.MAX_WBITS)
+                self.raw_fallback = False
+                data = self.z.decompress(chunk, self.cap - self.out + 1)
+            else:
+                raise ProxyRefused(502, 'corrupt compressed body from upstream')
+        self.started = True
+        if self.z.unconsumed_tail:
+            raise ProxyRefused(413, f'decompressed body exceeds proxy cap of {self.cap} bytes')
+        return self._account(data)
+
+    def finish(self) -> bytes:
+        if self.z is None:
+            return b''
+        return self._account(self.z.flush())
+
+
 def _decode_body(data: bytes, encoding: str) -> bytes:
     for enc in reversed([e.strip().lower() for e in encoding.split(',') if e.strip()]):
         if enc in ('gzip', 'x-gzip'):
@@ -237,7 +308,9 @@ def proxy_fetch(envelope: dict, cfg) -> tuple[int, str, list, bytes]:
         declared = resp.headers.get('Content-Length')
         if declared and declared.isdigit() and int(declared) > cfg.max_bytes:
             raise ProxyRefused(413, f'upstream body is {int(declared)} bytes; proxy cap is {cfg.max_bytes}')
-        chunks, total = [], 0
+        encoding = (resp.headers.get('Content-Encoding') or '').strip().lower()
+        decoder = _Decoder(encoding, cfg.max_bytes)
+        chunks, total, sniffed = [], 0, False
         while True:
             chunk = resp.read(256 * 1024)
             if not chunk:
@@ -245,22 +318,23 @@ def proxy_fetch(envelope: dict, cfg) -> tuple[int, str, list, bytes]:
             total += len(chunk)
             if total > cfg.max_bytes:
                 raise ProxyRefused(413, f'upstream body exceeds proxy cap of {cfg.max_bytes} bytes')
-            chunks.append(chunk)
+            plain = decoder.feed(chunk)
+            if plain:
+                chunks.append(plain)
+                if not sniffed and sum(map(len, chunks)) >= 512:
+                    sniffed = True
+                    if looks_like_media(b''.join(chunks)[:4096]):
+                        raise ProxyRefused(415, 'upstream body is audio/video data; this proxy never relays media')
+        chunks.append(decoder.finish())
         data = b''.join(chunks)
+        if not sniffed and looks_like_media(data[:4096]):
+            raise ProxyRefused(415, 'upstream body is audio/video data; this proxy never relays media')
         out_headers = []
-        encoding = ''
         for k, v in resp.headers.items():
             lk = k.lower()
-            if lk == 'content-encoding':
-                encoding = v
-                continue
-            if lk in ('content-length', 'transfer-encoding', 'connection'):
+            if lk in ('content-encoding', 'content-length', 'transfer-encoding', 'connection'):
                 continue
             out_headers.append([k, v])
-        if encoding:
-            data = _decode_body(data, encoding)
-            if len(data) > cfg.max_bytes * 4:
-                raise ProxyRefused(413, 'decompressed body too large')
         return resp.status, resp.geturl(), out_headers, data
 
 
@@ -295,9 +369,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def _client_key(self) -> str:
         if self.cfg.trust_forwarded:
+            # The reverse proxy appends the real client address as the *last* hop;
+            # earlier entries are whatever the client chose to send.
             fwd = self.headers.get('X-Forwarded-For')
             if fwd:
-                return fwd.split(',')[0].strip()
+                return fwd.split(',')[-1].strip()
         return self.client_address[0]
 
     def end_headers(self):
@@ -399,7 +475,8 @@ def main(argv=None):
     ap.add_argument('--allow-any-port', action='store_true')
     ap.add_argument('--no-proxy', action='store_true', help='static hosting only')
     ap.add_argument('--cors-origin', default='', help='set if the app is served from another origin')
-    ap.add_argument('--trust-forwarded', action='store_true', help='rate-limit by X-Forwarded-For (behind a reverse proxy)')
+    ap.add_argument('--trust-forwarded', action='store_true',
+                    help='rate-limit by the last X-Forwarded-For hop (only behind a reverse proxy that appends it)')
     ap.add_argument('--quiet', action='store_true')
     cfg = ap.parse_args(argv)
     cfg.root = os.path.abspath(cfg.root)

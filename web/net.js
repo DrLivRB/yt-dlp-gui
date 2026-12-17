@@ -178,7 +178,7 @@ export async function proxyFetch(req, proxyURL) {
     timer.clear();
     let msg = `proxy refused (${res.status})`;
     try { msg = `proxy: ${(await res.json()).error}`; } catch { /* not json */ }
-    throw new NetError(msg, res.status === 415 || res.status === 413 ? 'proxy-media' : 'refused');
+    throw new NetError(msg, res.status === 415 || res.status === 413 ? 'proxy-media' : res.status === 429 ? 'rate-limited' : 'refused');
   }
   const body = new ByteQueue();
   timer.kick();

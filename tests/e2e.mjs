@@ -38,7 +38,8 @@ fs.mkdirSync(OUT, { recursive: true });
 const SERVER_ARGS = args.includes('--static-only') ? ['--no-proxy'] : [];
 const server = spawn('python3', [path.join(ROOT, 'server/serve.py'), '--port', String(PORT), '--quiet', ...SERVER_ARGS], {
   stdio: ['ignore', 'inherit', 'inherit'],
-  env: { ...process.env, SSL_CERT_FILE: process.env.SSL_CERT_FILE || '/root/.ccr/ca-bundle.crt' },
+  // Some sandboxes (like the one this was developed in) re-sign TLS with a local CA.
+  env: { ...process.env, ...(!process.env.SSL_CERT_FILE && fs.existsSync('/root/.ccr/ca-bundle.crt') ? { SSL_CERT_FILE: '/root/.ccr/ca-bundle.crt' } : {}) },
 });
 const stop = () => { try { server.kill(); } catch { /* ignore */ } };
 process.on('exit', stop);

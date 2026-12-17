@@ -24,7 +24,7 @@
   <section id="bridge-setup" class="card">
     <h2>YouTube needs the bridge</h2>
     <p>YouTube only lets <code>www.youtube.com</code> read its video servers, and its stream links only work from the IP address that requested them.
-      The bridge is a small bookmarklet that runs in a YouTube tab in <em>your</em> browser and relays yt-dlp's requests to this page. Nothing passes through any server.</p>
+      The bridge is a small bookmarklet that runs in a YouTube tab in <em>your</em> browser and relays yt-dlp's requests to this page. The video never passes through any server.</p>
     <ol>
       <li>Drag this to your bookmarks bar: <a id="bookmarklet" class="bookmarklet" href="#" title="Drag me to your bookmarks bar">yt-dlp bridge</a>
         <small>(or <a id="userscript" href="#" download="ytdlp-web-bridge.user.js">install the userscript</a>, or <button type="button" id="copy-bookmarklet" class="linklike">copy it</button>)</small></li>
@@ -76,7 +76,7 @@
         <option value="sw">Service-worker synchronous XHR</option>
       </select>
     </label>
-    <p class="hint">Files live in this tab's memory (a WebAssembly heap of up to ~2–4 GB) until you save them. Reloading the page discards them.</p>
+    <p class="hint">Files live in this tab's memory (roughly 1–2&nbsp;GB in practice) until you save them. Reloading the page discards them.</p>
   </details>
 </main>
 

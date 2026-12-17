@@ -185,8 +185,11 @@ things:
 yt-dlp only considers itself logged in when `LOGIN_INFO` is in its cookie jar
 (`_has_auth_cookies`), and `LOGIN_INFO` is HttpOnly. The app therefore adds a
 placeholder `LOGIN_INFO` to that cookie file. The placeholder never reaches
-YouTube, because a page can't set the `Cookie` header; the browser sends the
-real one. Verified: yt-dlp then reports `is_authenticated` and builds the
+YouTube: a page can't set the `Cookie` header, so bridge requests carry the
+browser's real cookies instead. The app also strips `Cookie`,
+`Authorization` and `X-Goog-*` from the few YouTube requests that go through the
+proxy (the `/tv` config page), and the server drops them for Google hosts as
+well. Verified: yt-dlp then reports `is_authenticated` and builds the
 `SAPISIDHASH` header. A live logged-in download was not tested.
 
 ## 6. Data path and memory
@@ -194,12 +197,17 @@ real one. Verified: yt-dlp then reports `is_authenticated` and builds the
 Media bytes flow:
 1. youtube.com tab (`fetch`),
 2. app page (transferred `ArrayBuffer`, no copy),
-3. Pyodide worker (one copy into the WebAssembly heap),
-4. the `.part` file in MEMFS.
+3. Pyodide worker (copied into Python),
+4. the `.part` file in MEMFS. MEMFS keeps file contents as JS typed arrays in
+   the worker, regrown with a copy as the file grows.
 
-Saving reads the file out in 16 MiB slices into `Blob` parts, so the browser can
-keep them off the JS heap, then triggers a normal download. ffmpeg.wasm jobs copy
-their inputs into ffmpeg's own heap; that heap is dropped after jobs over 96 MB.
+Saving reads the file out in 16 MiB slices, each wrapped in a `Blob` as it
+arrives, so the browser may keep them outside the JS heap. The download is then
+triggered from a Blob of those parts.
+
+ffmpeg.wasm jobs copy their inputs into ffmpeg's own heap. A merge therefore
+transiently holds about 5–6× its input size; the instance is discarded after big
+or failed jobs.
 
 ## 7. The proxy
 
@@ -210,11 +218,16 @@ returns the body with `X-Proxy-Status`, `X-Proxy-Url` and `X-Proxy-Headers`
   re-checked on every redirect;
 - any `Range` request;
 - audio/video content types (HLS/DASH manifests are allowed);
+- bodies whose first bytes are a media container or elementary stream,
+  whatever the content type;
 - known media hosts, googlevideo among them;
-- responses over 8 MiB;
-- more than 240 requests/min or 256 MiB/hour per client.
+- responses over 8 MiB after decompression; gzip/deflate is decoded as a stream
+  and cut off at the cap;
+- more than 240 requests/min or 256 MiB/hour per client. Behind a reverse
+  proxy, use `--trust-forwarded`; it keys on the last X-Forwarded-For hop.
 
-It decompresses gzip/deflate itself, so the page receives plain bytes.
+It drops `Cookie`/`Authorization` for Google/YouTube hosts. Any host that the
+proxy refused as media is fetched directly by the page from then on.
 
 ## 8. Comparison: YMusic
 

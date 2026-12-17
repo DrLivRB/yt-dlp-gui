@@ -72,6 +72,7 @@ export class Host {
     this.ffmpeg = null; // set by app.js when ffmpeg.wasm is available
     this.stats = { bridge: 0, proxy: 0, direct: 0, bytes: 0 };
     this.gvResolved = new Map(); // original googlevideo URL -> URL on the node that serves it
+    this.directHosts = new Set(); // hosts the proxy refused as media: fetch their GETs directly
   }
 
   /** Bridge fetch for googlevideo media, following alr=yes hops (see GOOGLEVIDEO_PLAYBACK). */
@@ -131,16 +132,28 @@ export class Host {
         throw new NetError('This needs the YouTube bridge: click "Open YouTube bridge tab" and run the bookmarklet there.', 'needs-bridge');
       }
     } else {
-      const ranged = !!headerValue(req.headers, 'range');
-      if (!ranged && this.settings.routePages === 'proxy' && this.proxyEnabled) {
+      // Media (ranges, prefetched fragments, hosts already seen serving media) goes
+      // straight from the site to the browser; pages and APIs try the proxy first.
+      const host = new URL(url).hostname;
+      const isGet = !req.method || req.method === 'GET';
+      const mediaFirst = !!headerValue(req.headers, 'range') || req.media || this.directHosts.has(host);
+      const useProxy = this.settings.routePages === 'proxy' && this.proxyEnabled;
+      if (!mediaFirst && useProxy) {
         try {
           res = await proxyFetch(req, this.proxyURL);
         } catch (e) {
-          if (e.kind !== 'proxy-media' || (req.method && req.method !== 'GET')) throw e;
-          res = await directFetch(req); // media: must come straight from the site
+          if (!isGet || !['proxy-media', 'rate-limited'].includes(e.kind)) throw e;
+          if (e.kind === 'proxy-media') this.directHosts.add(host); // stop sending this host's GETs to the proxy
+          res = await directFetch(req);
         }
       } else {
-        res = await directFetch(req);
+        try {
+          res = await directFetch(req);
+        } catch (e) {
+          // A host that serves media may also serve pages without CORS.
+          if (e.kind !== 'cors' || !useProxy || headerValue(req.headers, 'range')) throw e;
+          res = await proxyFetch(req, this.proxyURL);
+        }
       }
     }
     this.stats[res.route] = (this.stats[res.route] || 0) + 1;
@@ -223,7 +236,7 @@ export class Host {
     const id = ++this.seq;
     this.jobs.set(id, job);
     job.launch();
-    return { meta: { job: id, ranges: job.ranges.length, route: needsBridge(meta.url) ? 'YouTube bridge' : 'direct browser fetch' } };
+    return { meta: { job: id, ranges: job.ranges.length, concurrency: job.concurrency, route: needsBridge(meta.url) ? 'YouTube bridge' : 'direct browser fetch' } };
   }
 
   async op_dl_read(meta) {
@@ -243,7 +256,7 @@ export class Host {
   /* ---------------- fragment prefetch (HLS/DASH -N) ---------------- */
   op_prefetch(meta) {
     this.prefetch.start(meta.items || [], meta.concurrency || 1); // empty list = drop leftovers
-    return { meta: {} };
+    return { meta: { concurrency: this.prefetch.n } };
   }
 
   /* ---------------- misc ---------------- */
@@ -424,7 +437,7 @@ class Prefetcher {
     while (this.active < this.n && this.launched < this.items.length && this.launched < this.consumed + 2 * this.n) {
       const item = this.items[this.launched++];
       this.active++;
-      const p = this.host.requestNoCache({ method: 'GET', url: item.url, headers: item.headers, timeout: 60 })
+      const p = this.host.requestNoCache({ method: 'GET', url: item.url, headers: item.headers, timeout: 60, media: true })
         .then(async (res) => {
           if (gen !== this.gen) { res.abort(); throw new NetError('prefetch cancelled'); }
           this.inflight.add(res);
