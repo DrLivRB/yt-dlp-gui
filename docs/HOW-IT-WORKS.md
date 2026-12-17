@@ -123,9 +123,14 @@ re-checks with `redirect: 'manual'` and reports what happened.
 
 ### The JS sandbox
 
-The player code touches `XMLHttpRequest.prototype` and similar objects when it
-loads. Deleting network APIs breaks it, so they are replaced by stubs of the
-same shape that throw when called.
+The solver runs in a blob worker inside an `<iframe sandbox="allow-scripts">`
+(opaque origin) whose `srcdoc` sets a `default-src 'none'` CSP. The worker
+inherits that CSP, so the player code has no network access of any kind,
+dynamic `import()` included. An earlier version only stubbed `fetch` and its
+siblings inside a same-origin worker; the review found that `import()` still
+escaped. The player code references `XMLHttpRequest.prototype` and similar
+objects when it loads, which is why the APIs are blocked by policy rather than
+deleted.
 
 ### ffprobe in ffmpeg.wasm
 

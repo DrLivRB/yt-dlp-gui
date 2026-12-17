@@ -89,7 +89,14 @@
     });
     var ctl = new AbortController();
     controllers.set(m.id, ctl);
-    var timer = m.timeout ? setTimeout(function () { ctl.abort(); }, m.timeout * 1000) : null;
+    /* Inactivity timeout (like a socket timeout): re-armed whenever data arrives. */
+    var timer = null;
+    function arm() {
+      if (!m.timeout) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () { ctl.abort(); }, m.timeout * 1000);
+    }
+    arm();
     stats.requests++; stats.active++; ui.update();
     var init = {
       method: m.method || 'GET',
@@ -128,6 +135,7 @@
       }
       function pump() {
         return reader.read().then(function (r) {
+          arm();
           if (r.done) { flush(); return; }
           buf.push(r.value); size += r.value.length; stats.bytes += r.value.length;
           if (size >= CHUNK) { flush(); ui.update(); }

@@ -176,6 +176,14 @@ Consequences:
 - The bookmarklet embeds its full code, so it doesn't load scripts from the
   server at run time. Updating the app therefore means re-dragging the
   bookmarklet.
-- YouTube's player JS runs only inside a throwaway worker. `fetch`, XHR,
-  WebSocket and similar APIs are replaced there by stubs that throw. It is killed
-  after 60 s.
+- YouTube's player JS (through the yt-dlp-ejs solver) runs in a throwaway
+  worker inside a **sandboxed, opaque-origin iframe**.
+  - Its CSP is `default-src 'none'`, so it can't reach the network at all:
+    `fetch`, XHR, WebSocket, `importScripts` and dynamic `import()` are all
+    refused.
+  - It can't touch this site's storage or service worker.
+  - It is killed after 60 s.
+  - Verified in Chromium and Firefox with exfiltration attempts against a local
+    server.
+  - If that iframe can't start, a plain worker with network APIs stubbed out is
+    used instead. That fallback is weaker: `import()` would still work there.

@@ -92,18 +92,32 @@ function filterHeaders(pairs) {
   return h;
 }
 
-async function pumpBody(res, queue) {
-  if (!res.body) { queue.end(); return; }
+/** Inactivity timer: like a socket timeout, it only fires when nothing arrives
+ *  for `seconds`; slow but steady transfers are never cut off. */
+function idleTimer(seconds, onIdle) {
+  if (!seconds) return { kick() {}, clear() {} };
+  let t = setTimeout(onIdle, seconds * 1000);
+  return {
+    kick() { clearTimeout(t); t = setTimeout(onIdle, seconds * 1000); },
+    clear() { clearTimeout(t); },
+  };
+}
+
+async function pumpBody(res, queue, timer) {
+  if (!res.body) { queue.end(); timer.clear(); return; }
   const reader = res.body.getReader();
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      timer.kick();
       queue.push(value);
     }
     queue.end();
   } catch (e) {
-    queue.fail(new NetError(`body read failed: ${e.message || e}`));
+    queue.fail(new NetError(e.name === 'AbortError' ? 'no data received within the timeout' : `body read failed: ${e.message || e}`));
+  } finally {
+    timer.clear();
   }
 }
 
@@ -116,7 +130,7 @@ function headerPairs(headers) {
 /* ------------------------------------------------------------------ direct */
 export async function directFetch(req) {
   const ctl = new AbortController();
-  const timer = req.timeout ? setTimeout(() => ctl.abort(), req.timeout * 1000) : null;
+  const timer = idleTimer(req.timeout, () => ctl.abort());
   let res;
   try {
     res = await fetch(req.url, {
@@ -126,20 +140,23 @@ export async function directFetch(req) {
       referrerPolicy: 'no-referrer',
     });
   } catch (e) {
-    if (timer) clearTimeout(timer);
+    timer.clear();
     const host = new URL(req.url).hostname;
     throw new NetError(e.name === 'AbortError' ? `timed out fetching ${host}`
       : `browser could not read ${host} directly (no CORS permission or network error)`, 'cors');
   }
   const body = new ByteQueue();
-  pumpBody(res, body).finally(() => timer && clearTimeout(timer));
+  timer.kick();
+  pumpBody(res, body, timer);
   return { status: res.status, statusText: res.statusText, url: res.url || req.url, headers: headerPairs(res.headers), route: 'direct', body, abort: () => ctl.abort() };
 }
 
 /* ------------------------------------------------------------------- proxy */
 export async function proxyFetch(req, proxyURL) {
   const ctl = new AbortController();
-  const timer = req.timeout ? setTimeout(() => ctl.abort(), (req.timeout + 5) * 1000) : null;
+  // The proxy buffers the whole (≤ 8 MiB) response before answering, so allow it
+  // the upstream timeout plus some slack before the first byte.
+  const timer = idleTimer(req.timeout ? req.timeout + 10 : 0, () => ctl.abort());
   let body_b64 = null;
   if (req.body && req.body.byteLength) {
     let s = '';
@@ -154,20 +171,23 @@ export async function proxyFetch(req, proxyURL) {
       body: JSON.stringify({ url: req.url, method: req.method || 'GET', headers: req.headers || [], body_b64 }),
     });
   } catch (e) {
-    if (timer) clearTimeout(timer);
-    throw new NetError(`proxy unreachable: ${e.message || e}`);
+    timer.clear();
+    throw new NetError(e.name === 'AbortError' ? 'proxy timed out' : `proxy unreachable: ${e.message || e}`);
   }
   if (!res.headers.has('X-Proxy-Status')) {
-    if (timer) clearTimeout(timer);
+    timer.clear();
     let msg = `proxy refused (${res.status})`;
     try { msg = `proxy: ${(await res.json()).error}`; } catch { /* not json */ }
     throw new NetError(msg, res.status === 415 || res.status === 413 ? 'proxy-media' : 'refused');
   }
   const body = new ByteQueue();
-  pumpBody(res, body).finally(() => timer && clearTimeout(timer));
+  timer.kick();
+  pumpBody(res, body, timer);
+  let finalUrl = req.url;
+  try { finalUrl = decodeURIComponent(res.headers.get('X-Proxy-Url') || req.url); } catch { /* keep req.url */ }
   return {
     status: Number(res.headers.get('X-Proxy-Status')), statusText: '',
-    url: decodeURIComponent(res.headers.get('X-Proxy-Url') || req.url),
+    url: finalUrl,
     headers: JSON.parse(res.headers.get('X-Proxy-Headers') || '[]'),
     route: 'proxy', body, abort: () => ctl.abort(),
   };
@@ -179,6 +199,7 @@ export class Bridge extends EventTarget {
     super();
     this.win = null;
     this.frame = null;
+    this.frameWin = null;
     this.connected = false;
     this.embedded = false;
     this.login = false;
@@ -225,8 +246,19 @@ export class Bridge extends EventTarget {
   }
 
   _checkAlive() {
-    if (this.connected && (!this.win || this.win.closed)) this._setConnected(false);
-    if (this.frame && !this.frame.isConnected) this.frame = null;
+    if (this.frame && !this.frame.isConnected) { this.frame = null; this.frameWin = null; }
+    if (this.connected && (!this.win || this.win.closed)) {
+      if (this.frameWin && this.frame && this.win !== this.frameWin) {
+        // The bridge tab went away but the userscript frame is still here: use it.
+        for (const [id, r] of this.reqs) { if (r.win === this.win) { this.reqs.delete(id); r.fail(new NetError('YouTube bridge tab was closed')); } }
+        this.win = this.frameWin;
+        this.embedded = true;
+        this.login = false;
+        this.dispatchEvent(new Event('change'));
+      } else {
+        this._setConnected(false);
+      }
+    }
   }
 
   _onMessage(ev) {
@@ -239,6 +271,7 @@ export class Bridge extends EventTarget {
         this._send({ type: 'hello-ack' }, null, ev.source);
         return;
       }
+      if (m.embedded) this.frameWin = ev.source;
       this.win = ev.source;
       this.login = !!m.login;
       this.embedded = !!m.embedded;

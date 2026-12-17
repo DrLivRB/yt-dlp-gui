@@ -225,8 +225,10 @@ function onWorkerMessage(ev) {
       break;
     case 'host':
       host.handle(m.op, JSON.parse(m.meta || '{}'), m.data).then((out) => {
-        const data = out.data || null;
-        worker.postMessage({ type: 'host-reply', id: m.id, meta: JSON.stringify(out.meta || {}), data }, data && data.buffer && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength ? [data.buffer] : []);
+        let data = out.data || null;
+        // A view into a bigger buffer would be cloned whole: copy just the view, then transfer it.
+        if (data && (data.byteOffset !== 0 || data.byteLength !== data.buffer.byteLength)) data = data.slice();
+        worker.postMessage({ type: 'host-reply', id: m.id, meta: JSON.stringify(out.meta || {}), data }, data ? [data.buffer] : []);
       });
       break;
     case 'notify':
@@ -240,7 +242,7 @@ function onWorkerMessage(ev) {
       break;
     case 'file-chunk': {
       const w = fileWaiters.get(m.id);
-      if (w) w.parts.push(m.data);
+      if (w) w.parts.push(new Blob([m.data])); // let the browser hold it outside the JS heap
       break;
     }
     case 'file-end': {
@@ -252,6 +254,12 @@ function onWorkerMessage(ev) {
       term.sys(`[files] uploaded ${m.path} (${fmtSize(m.size)}) — refer to it by that path in your command`);
       break;
     case 'fatal':
+      if (m.where === 'read-file' && fileWaiters.has(m.id)) {
+        const w = fileWaiters.get(m.id);
+        fileWaiters.delete(m.id);
+        w.reject(new Error(m.message.split('\n')[0]));
+        break;
+      }
       term.sys(`[runtime] ${m.where} failed: ${m.message}`, 'err');
       if (m.where === 'init') pill('#st-runtime', 'failed to load', 'bad');
       if (m.where === 'run') finishRun(1, null);
@@ -282,7 +290,7 @@ function fmtSize(n) {
 /** Resolves to {parts: Uint8Array[], size}. */
 function readFile(path) {
   const id = ++fileSeq;
-  return new Promise((resolve) => { fileWaiters.set(id, { parts: [], resolve }); worker.postMessage({ type: 'read-file', id, path }); });
+  return new Promise((resolve, reject) => { fileWaiters.set(id, { parts: [], resolve, reject }); worker.postMessage({ type: 'read-file', id, path }); });
 }
 async function saveFile(path) {
   const { parts, size } = await readFile(path);
@@ -350,6 +358,8 @@ async function startRun(command) {
   if (running) return;
   running = ++runSeq;
   host.interrupt = false;
+  host.prefetch.reset();
+  savedPaths.clear(); // auto-save dedupe is per run
   $('#run').disabled = true;
   $('#stop').disabled = false;
   term.sys(`$ ${command}`, 'sys');
@@ -366,13 +376,15 @@ async function startRun(command) {
 }
 async function finishRun(code, files) {
   running = null;
+  host.prefetch.reset(); // drop fragments a stopped/failed run left behind
   $('#run').disabled = false;
   $('#stop').disabled = true;
   term.sys(`[exit ${code}]`, code ? 'err' : 'sys');
   if (files) renderFiles(files);
   while (pendingAutoSave.length) {
     const p = pendingAutoSave.shift();
-    if (!files || files.some((f) => f.path === p)) await saveFile(p);
+    if (files && !files.some((f) => f.path === p)) continue;
+    try { await saveFile(p); } catch (e) { term.sys(`[files] could not save ${basename(p)}: ${e.message}`, 'warn'); }
   }
 }
 

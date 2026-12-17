@@ -81,63 +81,75 @@ export class FFmpegHost {
   exec(meta, data) {
     return this._exclusive(async () => {
       const ff = await this.load();
-      let off = 0;
+      let ok = false;
       let total = 0;
-      for (const inp of meta.inputs || []) {
-        // writeFile transfers (detaches) the buffer, so give each file its own copy.
-        const bytes = data.slice(off, off + inp.size);
-        off += inp.size;
-        total += inp.size;
-        await ff.writeFile(inp.name, bytes);
-      }
-      this.logs = [];
-      const t0 = performance.now();
-      let code;
-      let probeOut = null;
       try {
-        if (meta.prog === 'ffprobe') {
-          // ffmpeg.wasm's ffprobe does not reliably surface stdout (and returns -1
-          // when main() returns normally), so have it write its report to a file.
-          const outName = '/work/ffprobe.out';
-          code = await ff.ffprobe([...meta.args, '-o', outName]);
-          try {
-            probeOut = new TextDecoder().decode(await ff.readFile(outName));
-            await ff.deleteFile(outName);
-            if (code === -1) code = 0;
-          } catch { /* no report written */ }
-        } else {
-          code = await ff.exec(meta.args);
+        const result = await this._run(ff, meta, data, (n) => { total += n; });
+        ok = true;
+        return result;
+      } finally {
+        for (const f of [...(meta.inputs || []), ...(meta.outputs || []), { name: '/work/ffprobe.out' }]) {
+          try { await ff.deleteFile(f.name); } catch { /* not created */ }
         }
-      } catch (e) {
-        code = 1;
-        this.logs.push({ type: 'stderr', message: `ffmpeg.wasm crashed: ${e.message || e}` });
+        if (!ok || total > BIG_JOB) this.unload(); // give the memory back / don't reuse a broken instance
       }
-      const logs = this.logs;
-      this.logs = null;
-      const outputs = [];
-      const parts = [];
-      for (const out of meta.outputs || []) {
-        try {
-          const bytes = await ff.readFile(out.name);
-          outputs.push({ path: out.path, name: out.name, size: bytes.byteLength });
-          parts.push(bytes);
-          total += bytes.byteLength;
-        } catch {
-          outputs.push({ path: out.path, name: out.name, size: null });
-        }
-      }
-      for (const f of [...(meta.inputs || []), ...(meta.outputs || [])]) {
-        try { await ff.deleteFile(f.name); } catch { /* not created */ }
-      }
-      if (total > BIG_JOB) this.unload(); // give the memory back
-      const size = parts.reduce((a, p) => a + p.byteLength, 0);
-      const joined = new Uint8Array(size);
-      let p = 0;
-      for (const part of parts) { joined.set(part, p); p += part.byteLength; }
-      const text = (type) => logs.filter((l) => l.type === type).map((l) => l.message).join('\n') + (logs.length ? '\n' : '');
-      this.log(`[ffmpeg] ${meta.prog} finished with code ${code} in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
-      const stdout = probeOut !== null ? probeOut : text('stdout');
-      return { meta: { code, stdout, stderr: text('stderr'), outputs }, data: joined };
     });
+  }
+
+  async _run(ff, meta, data, count) {
+    let off = 0;
+    let total = 0;
+    for (const inp of meta.inputs || []) {
+      // writeFile transfers (detaches) the buffer, so give each file its own copy.
+      const bytes = data.slice(off, off + inp.size);
+      off += inp.size;
+      total += inp.size;
+      await ff.writeFile(inp.name, bytes);
+    }
+    this.logs = [];
+    const t0 = performance.now();
+    let code;
+    let probeOut = null;
+    try {
+      if (meta.prog === 'ffprobe') {
+        // ffmpeg.wasm's ffprobe does not reliably surface stdout (and returns -1
+        // when main() returns normally), so have it write its report to a file.
+        const outName = '/work/ffprobe.out';
+        code = await ff.ffprobe([...meta.args, '-o', outName]);
+        try {
+          probeOut = new TextDecoder().decode(await ff.readFile(outName));
+          await ff.deleteFile(outName);
+          if (code === -1) code = 0;
+        } catch { /* no report written */ }
+      } else {
+        code = await ff.exec(meta.args);
+      }
+    } catch (e) {
+      code = 1;
+      this.logs.push({ type: 'stderr', message: `ffmpeg.wasm crashed: ${e.message || e}` });
+    }
+    const logs = this.logs;
+    this.logs = null;
+    const outputs = [];
+    const parts = [];
+    for (const out of meta.outputs || []) {
+      try {
+        const bytes = await ff.readFile(out.name);
+        outputs.push({ path: out.path, name: out.name, size: bytes.byteLength });
+        parts.push(bytes);
+        total += bytes.byteLength;
+      } catch {
+        outputs.push({ path: out.path, name: out.name, size: null });
+      }
+    }
+    count(total);
+    const size = parts.reduce((a, p) => a + p.byteLength, 0);
+    const joined = new Uint8Array(size);
+    let p = 0;
+    for (const part of parts) { joined.set(part, p); p += part.byteLength; }
+    const text = (type) => logs.filter((l) => l.type === type).map((l) => l.message).join('\n') + (logs.length ? '\n' : '');
+    this.log(`[ffmpeg] ${meta.prog} finished with code ${code} in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+    const stdout = probeOut !== null ? probeOut : text('stdout');
+    return { meta: { code, stdout, stderr: text('stderr'), outputs }, data: joined };
   }
 }

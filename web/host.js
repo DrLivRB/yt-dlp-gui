@@ -18,6 +18,8 @@ const GOOGLEVIDEO_PLAYBACK = /^https:\/\/[a-z0-9-]+\.googlevideo\.com\/videoplay
 const MAX_GV_HOPS = 5;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/* A yield that background-tab timer throttling doesn't stretch to 1 s. */
+const tick = () => new Promise((r) => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });
 
 function headerValue(pairs, name) {
   const n = name.toLowerCase();
@@ -173,9 +175,7 @@ export class Host {
     if (meta.method !== 'HEAD') {
       await res.body.ready();
       const until = performance.now() + 25;
-      while (!res.body.done && res.body.buffered < FIRST_CHUNK && performance.now() < until) {
-        await Promise.race([res.body.ready().then(() => sleep(2)), sleep(5)]);
-      }
+      while (!res.body.done && res.body.buffered < FIRST_CHUNK && performance.now() < until) await tick();
     }
     if (res.body.error && !res.body.buffered) throw res.body.error;
     const first = res.body.take(FIRST_CHUNK);
@@ -407,7 +407,11 @@ class RangeJob {
 /* Fetch upcoming fragments concurrently; yt-dlp's sequential requests are served from here. */
 class Prefetcher {
   constructor(host) { this.host = host; this.reset(); }
-  reset() { this.items = []; this.byKey = new Map(); this.launched = 0; this.consumed = 0; this.n = 1; this.active = 0; this.gen = (this.gen || 0) + 1; }
+  reset() {
+    for (const res of this.inflight || []) { try { res.abort(); } catch { /* ignore */ } }
+    this.inflight = new Set();
+    this.items = []; this.byKey = new Map(); this.launched = 0; this.consumed = 0; this.n = 1; this.active = 0; this.gen = (this.gen || 0) + 1;
+  }
   static key(method, url, headers) { return `${(method || 'GET').toUpperCase()} ${url} ${headerValue(headers, 'range') || ''}`; }
   start(items, n) {
     this.reset();
@@ -422,7 +426,10 @@ class Prefetcher {
       this.active++;
       const p = this.host.requestNoCache({ method: 'GET', url: item.url, headers: item.headers, timeout: 60 })
         .then(async (res) => {
-          const data = await res.body.readAll();
+          if (gen !== this.gen) { res.abort(); throw new NetError('prefetch cancelled'); }
+          this.inflight.add(res);
+          let data;
+          try { data = await res.body.readAll(); } finally { this.inflight.delete(res); }
           const body = new ByteQueue();
           body.push(data);
           body.end();
@@ -444,27 +451,17 @@ class Prefetcher {
   }
 }
 
-/* Run untrusted-ish JS (YouTube's player code via the yt-dlp-ejs solver) in a
-   throwaway worker with network APIs removed, capturing console output. */
-const SANDBOX_SRC = `
+/* Run YouTube's player code (via the yt-dlp-ejs solver) away from the app.
+ *
+ * Preferred: a sandboxed, opaque-origin iframe (no access to this origin's
+ * storage or service worker) whose CSP is `default-src 'none'`, so fetch, XHR,
+ * WebSocket, importScripts and dynamic import() are all refused. Each job runs in
+ * a throwaway worker inside it, which inherits that CSP. Verified in Chromium and
+ * Firefox: none of those reached the network. If the iframe can't start, a plain
+ * worker with network APIs stubbed out is used instead (weaker: import() works).
+ */
+const SANDBOX_WORKER_SRC = `
 'use strict';
-// Network-capable APIs are replaced by inert stand-ins with the same shape, so
-// code that merely references them (e.g. X.prototype) still loads, but any
-// attempt to actually use the network throws.
-(() => {
-  const blocked = (name) => function () { throw new Error(name + ' is disabled in the challenge sandbox'); };
-  for (const k of ['fetch', 'importScripts']) {
-    try { Object.defineProperty(self, k, { value: blocked(k), configurable: false, writable: false }); } catch (e) {}
-  }
-  for (const k of ['XMLHttpRequest', 'WebSocket', 'WebTransport', 'EventSource', 'BroadcastChannel', 'Worker', 'SharedWorker']) {
-    const C = blocked(k);
-    try { Object.defineProperty(self, k, { value: C, configurable: false, writable: false }); } catch (e) {}
-  }
-  for (const k of ['indexedDB', 'caches']) {
-    try { Object.defineProperty(self, k, { value: undefined, configurable: false, writable: false }); } catch (e) {}
-  }
-  try { if (self.navigator && navigator.sendBeacon) Object.defineProperty(navigator, 'sendBeacon', { value: blocked('sendBeacon') }); } catch (e) {}
-})();
 self.onmessage = (e) => {
   const out = [], err = [];
   const fmt = (a) => a.map((x) => typeof x === 'string' ? x : (() => { try { return JSON.stringify(x); } catch (_) { return String(x); } })()).join(' ');
@@ -473,16 +470,101 @@ self.onmessage = (e) => {
   catch (x) { err.push(String((x && x.stack) || x)); }
   self.postMessage({ stdout: out.join('\\n'), stderr: err.join('\\n') });
 };`;
-let sandboxURL = null;
+const SANDBOX_CSP = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:";
+const SANDBOX_DOC = `<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}"><script>
+const url = URL.createObjectURL(new Blob([${JSON.stringify(SANDBOX_WORKER_SRC)}], { type: 'text/javascript' }));
+onmessage = (e) => {
+  if (e.source !== parent) return;
+  const w = new Worker(url);
+  w.onmessage = (m) => { parent.postMessage({ id: e.data.id, result: m.data }, '*'); w.terminate(); };
+  w.onerror = (x) => { parent.postMessage({ id: e.data.id, result: { stdout: '', stderr: 'JS sandbox error: ' + x.message } }, '*'); w.terminate(); };
+  w.postMessage(e.data.code);
+};
+parent.postMessage({ ready: true, origin: String(self.origin) }, '*');
+<\/script>`;
 
-export function runSandboxed(code, timeoutMs) {
-  sandboxURL = sandboxURL || URL.createObjectURL(new Blob([SANDBOX_SRC], { type: 'text/javascript' }));
+class FrameSandbox {
+  constructor() { this.frame = null; this.ready = null; this.pending = new Map(); this.seq = 0; this.listening = false; }
+  _listen() {
+    if (this.listening) return;
+    this.listening = true;
+    window.addEventListener('message', (ev) => {
+      if (!this.frame || ev.source !== this.frame.contentWindow) return;
+      const m = ev.data || {};
+      if (m.ready) { if (m.origin === 'null') this._onReady(); else this._onFail(new Error('sandbox is not opaque')); return; }
+      const p = this.pending.get(m.id);
+      if (p) { this.pending.delete(m.id); p(m.result); }
+    });
+  }
+  ensure() {
+    if (this.ready) return this.ready;
+    this._listen();
+    this.ready = new Promise((resolve, reject) => {
+      this._onReady = resolve;
+      this._onFail = reject;
+      const f = document.createElement('iframe');
+      f.sandbox = 'allow-scripts';
+      f.srcdoc = SANDBOX_DOC;
+      f.title = 'JS challenge sandbox';
+      f.style.display = 'none';
+      document.body.appendChild(f);
+      this.frame = f;
+      setTimeout(() => reject(new Error('sandbox frame did not start')), 5000);
+    });
+    this.ready.catch(() => this.destroy());
+    return this.ready;
+  }
+  destroy() {
+    if (this.frame) this.frame.remove();
+    this.frame = null;
+    this.ready = null;
+    for (const p of this.pending.values()) p({ stdout: '', stderr: 'JS sandbox was reset' });
+    this.pending.clear();
+  }
+  async run(code, timeoutMs) {
+    await this.ensure();
+    const id = ++this.seq;
+    const t0 = performance.now();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { this.pending.delete(id); this.destroy(); resolve({ stdout: '', stderr: `JS sandbox timed out after ${timeoutMs} ms` }); }, timeoutMs);
+      this.pending.set(id, (r) => { clearTimeout(timer); resolve({ ...r, ms: Math.round(performance.now() - t0), sandbox: 'opaque-csp-frame' }); });
+      this.frame.contentWindow.postMessage({ id, code }, '*');
+    });
+  }
+}
+const frameSandbox = new FrameSandbox();
+
+const STUB_PRELUDE = `
+(() => {
+  const blocked = (name) => function () { throw new Error(name + ' is disabled in the challenge sandbox'); };
+  for (const k of ['fetch', 'importScripts']) {
+    try { Object.defineProperty(self, k, { value: blocked(k), configurable: false, writable: false }); } catch (e) {}
+  }
+  for (const k of ['XMLHttpRequest', 'WebSocket', 'WebTransport', 'EventSource', 'BroadcastChannel', 'Worker', 'SharedWorker']) {
+    try { Object.defineProperty(self, k, { value: blocked(k), configurable: false, writable: false }); } catch (e) {}
+  }
+  for (const k of ['indexedDB', 'caches']) {
+    try { Object.defineProperty(self, k, { value: undefined, configurable: false, writable: false }); } catch (e) {}
+  }
+})();`;
+let stubURL = null;
+
+function runInStubWorker(code, timeoutMs) {
+  stubURL = stubURL || URL.createObjectURL(new Blob([STUB_PRELUDE + SANDBOX_WORKER_SRC], { type: 'text/javascript' }));
   return new Promise((resolve) => {
-    const w = new Worker(sandboxURL);
+    const w = new Worker(stubURL);
     const t0 = performance.now();
     const timer = setTimeout(() => { w.terminate(); resolve({ stdout: '', stderr: `JS sandbox timed out after ${timeoutMs} ms` }); }, timeoutMs);
-    w.onmessage = (e) => { clearTimeout(timer); w.terminate(); resolve({ ...e.data, ms: Math.round(performance.now() - t0) }); };
+    w.onmessage = (e) => { clearTimeout(timer); w.terminate(); resolve({ ...e.data, ms: Math.round(performance.now() - t0), sandbox: 'stub-worker' }); };
     w.onerror = (e) => { clearTimeout(timer); w.terminate(); resolve({ stdout: '', stderr: `JS sandbox error: ${e.message}` }); };
     w.postMessage(code);
   });
+}
+
+export async function runSandboxed(code, timeoutMs) {
+  try {
+    return await frameSandbox.run(code, timeoutMs);
+  } catch {
+    return runInStubWorker(code, timeoutMs);
+  }
 }

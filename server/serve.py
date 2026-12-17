@@ -367,7 +367,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header('Content-Type', 'application/octet-stream')
         self.send_header('Content-Length', str(len(data)))
         self.send_header('X-Proxy-Status', str(status))
-        self.send_header('X-Proxy-Url', urllib.parse.quote(final_url, safe=':/?&=%#@+,;~!$\'()*[]'))
+        # Fully percent-encoded so the page can decodeURIComponent() it back exactly.
+        self.send_header('X-Proxy-Url', urllib.parse.quote(final_url, safe=''))
         self.send_header('X-Proxy-Headers', json.dumps(headers, ensure_ascii=True))
         self.end_headers()
         self.wfile.write(data)

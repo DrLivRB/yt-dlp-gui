@@ -63,6 +63,7 @@ class BrowserJCP(EJSBaseJCP, BuiltinIEContentProvider):
             raise JsChallengeProviderError(f'browser JS sandbox failed: {e}') from e
         if meta.get('stderr'):
             raise JsChallengeProviderError(f'Error running JS in browser: {meta["stderr"].strip()}')
+        self.logger.debug(f'Challenge solver finished in {meta.get("ms", "?")} ms (sandbox: {meta.get("sandbox", "?")})')
         stdout = meta.get('stdout') or ''
         try:
             json.loads(stdout)
