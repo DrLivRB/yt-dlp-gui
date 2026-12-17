@@ -1,0 +1,410 @@
+/* Host operations: everything Python asks the page to do (see web/py/ytdlp_web/host.py). */
+import { ByteQueue, NetError, directFetch, isMediaHost, needsBridge, proxyFetch } from './net.js';
+
+const FIRST_CHUNK = 1 << 20;   // bytes returned together with response headers
+/* Pages whose content depends on a User-Agent that browsers refuse to let a page
+   set. YouTube serves the TV app config (and with it the TV player JS URL) only
+   to TV user agents, so this small HTML page goes through the server proxy with
+   yt-dlp's TV User-Agent. The player API call and all media still use the bridge. */
+const UA_DEPENDENT_PAGES = [/^https:\/\/www\.youtube\.com\/tv(?:[?#]|$)/];
+const MAX_STREAMS = 64;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function headerValue(pairs, name) {
+  const n = name.toLowerCase();
+  for (const [k, v] of pairs || []) if (k.toLowerCase() === n) return v;
+  return null;
+}
+
+/** fetch() decodes gzip/br itself but keeps the headers; make them truthful for yt-dlp. */
+function normalizeHeaders(res, method) {
+  const enc = headerValue(res.headers, 'content-encoding');
+  let headers = res.headers;
+  if (enc && res.route !== 'proxy' && !/^identity$/i.test(enc)) {
+    headers = headers.filter(([k]) => !/^(content-encoding|content-length)$/i.test(k));
+  }
+  return headers;
+}
+
+export class Host {
+  constructor({ bridge, settings, proxyURL, log, onStats }) {
+    this.bridge = bridge;
+    this.settings = settings;
+    this.proxyURL = proxyURL;
+    this.proxyEnabled = false;
+    this.log = log;
+    this.onStats = onStats || (() => {});
+    this.streams = new Map();
+    this.jobs = new Map();
+    this.seq = 0;
+    this.prefetch = new Prefetcher(this);
+    this.interrupt = false;
+    this.warned = new Set();
+    this.ffmpeg = null; // set by app.js when ffmpeg.wasm is available
+    this.stats = { bridge: 0, proxy: 0, direct: 0, bytes: 0 };
+  }
+
+  warnOnce(key, msg) {
+    if (this.warned.has(key)) return;
+    this.warned.add(key);
+    this.log(msg, 'warn');
+  }
+
+  /** Pick a transport for one request (see net.js for what each one means). */
+  async request(req) {
+    const cached = this.prefetch.take(req);
+    if (cached) return cached;
+    return this.requestNoCache(req);
+  }
+
+  async requestNoCache(req) {
+    const url = req.url;
+    let res;
+    if (this.proxyEnabled && UA_DEPENDENT_PAGES.some((re) => re.test(url)) && headerValue(req.headers, 'user-agent')) {
+      res = await proxyFetch(req, this.proxyURL);
+    } else if (needsBridge(url)) {
+      if (this.bridge.connected) {
+        res = await this.bridge.fetch(req);
+      } else if (!isMediaHost(url) && this.proxyEnabled) {
+        this.warnOnce('yt-proxy', 'YouTube bridge not connected: YouTube pages/API go through the server proxy. ' +
+          'Listing formats works, but the stream URLs will be locked to the server\'s IP and cannot be downloaded. ' +
+          'Connect the bridge to download.');
+        res = await proxyFetch(req, this.proxyURL);
+      } else {
+        throw new NetError('This needs the YouTube bridge: click "Open YouTube bridge tab" and run the bookmarklet there.', 'needs-bridge');
+      }
+    } else {
+      const ranged = !!headerValue(req.headers, 'range');
+      if (!ranged && this.settings.routePages === 'proxy' && this.proxyEnabled) {
+        try {
+          res = await proxyFetch(req, this.proxyURL);
+        } catch (e) {
+          if (e.kind !== 'proxy-media' || (req.method && req.method !== 'GET')) throw e;
+          res = await directFetch(req); // media: must come straight from the site
+        }
+      } else {
+        res = await directFetch(req);
+      }
+    }
+    this.stats[res.route] = (this.stats[res.route] || 0) + 1;
+    this.onStats(this.stats);
+    return res;
+  }
+
+  /** Entry point for every host call. Returns {meta, data}. */
+  async handle(op, meta, data) {
+    if (this.interrupt && op !== 'http_close' && op !== 'dl_close') {
+      this.interrupt = false;
+      return { meta: { interrupt: true } };
+    }
+    try {
+      const fn = this[`op_${op}`];
+      if (!fn) throw new NetError(`unknown host op ${op}`, 'error');
+      const out = await fn.call(this, meta, data);
+      return out || { meta: {} };
+    } catch (e) {
+      return { meta: { error: e.message || String(e), kind: e.kind || 'error' } };
+    }
+  }
+
+  /* ---------------- plain requests, streamed ---------------- */
+  async op_http(meta, data) {
+    const res = await this.request({
+      method: meta.method, url: meta.url, headers: meta.headers, timeout: meta.timeout,
+      body: data && data.byteLength ? data : null,
+    });
+    // Return headers with whatever body arrives quickly, so small responses take one
+    // round trip but slow streams are not held back.
+    if (meta.method !== 'HEAD') {
+      await res.body.ready();
+      const until = performance.now() + 25;
+      while (!res.body.done && res.body.buffered < FIRST_CHUNK && performance.now() < until) {
+        await Promise.race([res.body.ready().then(() => sleep(2)), sleep(5)]);
+      }
+    }
+    if (res.body.error && !res.body.buffered) throw res.body.error;
+    const first = res.body.take(FIRST_CHUNK);
+    let stream = null;
+    if (!(res.body.done && !res.body.items.length)) {
+      if (this.streams.size >= MAX_STREAMS) {
+        // yt-dlp forgot to close something; drop the oldest.
+        const [oldest] = this.streams.keys();
+        this.op_http_close({ stream: oldest });
+      }
+      stream = ++this.seq;
+      this.streams.set(stream, res);
+    }
+    this.stats.bytes += first.byteLength;
+    return {
+      meta: { status: res.status, statusText: res.statusText, url: res.url, headers: normalizeHeaders(res, meta.method), route: res.route, stream },
+      data: first,
+    };
+  }
+
+  async op_http_read(meta) {
+    const res = this.streams.get(meta.stream);
+    if (!res) return { meta: { eof: true } };
+    await res.body.ready();
+    const chunk = res.body.take(meta.max || (1 << 20));
+    if (!chunk.byteLength && res.body.error) { this.streams.delete(meta.stream); throw res.body.error; }
+    const eof = res.body.done && !res.body.items.length;
+    if (eof) this.streams.delete(meta.stream);
+    this.stats.bytes += chunk.byteLength;
+    return { meta: { eof }, data: chunk };
+  }
+
+  op_http_close(meta) {
+    const res = this.streams.get(meta.stream);
+    if (res) { this.streams.delete(meta.stream); try { res.abort(); } catch { /* ignore */ } }
+    return { meta: {} };
+  }
+
+  /* ---------------- parallel ranged download (-N) ---------------- */
+  op_dl_open(meta) {
+    const job = new RangeJob(this, meta);
+    const id = ++this.seq;
+    this.jobs.set(id, job);
+    job.launch();
+    return { meta: { job: id, ranges: job.ranges.length, route: needsBridge(meta.url) ? 'YouTube bridge' : 'direct browser fetch' } };
+  }
+
+  async op_dl_read(meta) {
+    const job = this.jobs.get(meta.job);
+    if (!job) throw new NetError('unknown download job');
+    const data = await job.read(meta.max || (4 << 20));
+    this.stats.bytes += data ? data.byteLength : 0;
+    return { meta: { eof: !data }, data: data || null };
+  }
+
+  op_dl_close(meta) {
+    const job = this.jobs.get(meta.job);
+    if (job) { job.close(); this.jobs.delete(meta.job); }
+    return { meta: {} };
+  }
+
+  /* ---------------- fragment prefetch (HLS/DASH -N) ---------------- */
+  op_prefetch(meta) {
+    this.prefetch.start(meta.items || [], meta.concurrency || 1);
+    return { meta: {} };
+  }
+
+  /* ---------------- misc ---------------- */
+  async op_sleep(meta) {
+    const ms = Math.min(Math.max(0, meta.seconds * 1000), 6 * 3600 * 1000);
+    const end = performance.now() + ms;
+    while (performance.now() < end) {
+      if (this.interrupt) break;
+      await sleep(Math.min(250, end - performance.now()));
+    }
+    return { meta: {} };
+  }
+
+  op_js_info() {
+    const ua = navigator.userAgent;
+    const m = ua.match(/(Firefox|Edg|OPR|Chrome|Chromium|Version)\/(\d+(?:\.\d+)*)/);
+    const name = m ? ({ Edg: 'edge', OPR: 'opera', Version: 'safari' }[m[1]] || m[1].toLowerCase()) : 'browser';
+    return { meta: { name: `browser-${name}`, version: m ? m[2] : '1.0' } };
+  }
+
+  async op_js_run(meta) {
+    const result = await runSandboxed(meta.code, (meta.timeout || 60) * 1000);
+    return { meta: result };
+  }
+
+  async op_cookies() {
+    const cookies = await this.bridge.cookies();
+    return { meta: { cookies } };
+  }
+
+  async op_ffmpeg(meta, data) {
+    if (!this.ffmpeg) throw new NetError('ffmpeg.wasm is not available on this site', 'error');
+    return this.ffmpeg.exec(meta, data);
+  }
+}
+
+/* Download one file as N concurrent byte ranges, handed out strictly in order. */
+class RangeJob {
+  constructor(host, meta) {
+    this.host = host;
+    this.url = meta.url;
+    this.headers = (meta.headers || []).filter(([k]) => k.toLowerCase() !== 'range');
+    this.total = meta.total;
+    this.concurrency = Math.max(1, Math.min(meta.concurrency || 1, 32));
+    this.retries = Math.max(0, Math.min(meta.retries ?? 10, 20));
+    const chunk = Math.max(64 * 1024, meta.chunk || (10 << 20));
+    this.ranges = [];
+    for (let s = meta.start || 0; s < this.total; s += chunk) this.ranges.push([s, Math.min(s + chunk, this.total) - 1]);
+    this.slots = new Map();
+    this.next = 0;
+    this.head = 0;
+    this.active = 0;
+    this.closed = false;
+  }
+
+  launch() {
+    // Keep at most `concurrency` requests in flight and one extra finished range buffered.
+    while (!this.closed && this.active < this.concurrency && this.next < this.ranges.length
+           && this.next <= this.head + this.concurrency) {
+      this._start(this.next++);
+    }
+  }
+
+  async _start(idx) {
+    const slot = { queue: new ByteQueue(), res: null };
+    this.slots.set(idx, slot);
+    this.active++;
+    let [start, end] = this.ranges[idx];
+    let attempt = 0;
+    try {
+      while (!this.closed) {
+        try {
+          const res = await this.host.request({
+            method: 'GET', url: this.url, timeout: 120,
+            headers: [...this.headers, ['Range', `bytes=${start}-${end}`]],
+          });
+          slot.res = res;
+          const whole = start === 0 && end === this.total - 1;
+          if (!(res.status === 206 || (res.status === 200 && whole))) {
+            res.abort();
+            throw new NetError(`HTTP ${res.status} for bytes ${start}-${end}`, res.status === 403 ? 'forbidden' : 'http');
+          }
+          for (;;) {
+            await res.body.ready();
+            const piece = res.body.take(1 << 30);
+            if (piece.byteLength) {
+              const allowed = end - start + 1;
+              const use = piece.byteLength > allowed ? piece.subarray(0, allowed) : piece;
+              slot.queue.push(use);
+              start += use.byteLength;
+              if (start > end) { res.abort(); break; }
+              continue;
+            }
+            if (res.body.error) throw res.body.error;
+            if (res.body.done) break;
+          }
+          if (start <= end) throw new NetError(`connection closed early (${end - start + 1} bytes missing)`);
+          slot.queue.end();
+          return;
+        } catch (e) {
+          if (this.closed) return;
+          if (++attempt > this.retries || e.kind === 'needs-bridge' || e.kind === 'forbidden') {
+            slot.queue.fail(e);
+            return;
+          }
+          this.host.log(`[download] range ${idx + 1}/${this.ranges.length}: ${e.message}; retry ${attempt}/${this.retries}`, 'warn');
+          await sleep(Math.min(500 * 2 ** (attempt - 1), 8000));
+        }
+      }
+    } finally {
+      this.active--;
+      this.launch();
+    }
+  }
+
+  async read(max) {
+    for (;;) {
+      if (this.head >= this.ranges.length) return null;
+      if (!this.slots.has(this.head)) this.launch();
+      const slot = this.slots.get(this.head);
+      if (!slot) throw new NetError('download scheduler stalled');
+      await slot.queue.ready();
+      if (slot.queue.items.length) return slot.queue.take(max);
+      if (slot.queue.error) throw slot.queue.error;
+      if (slot.queue.done) {
+        this.slots.delete(this.head);
+        this.head++;
+        this.launch();
+      }
+    }
+  }
+
+  close() {
+    this.closed = true;
+    for (const slot of this.slots.values()) { try { slot.res && slot.res.abort(); } catch { /* ignore */ } }
+    this.slots.clear();
+  }
+}
+
+/* Fetch upcoming fragments concurrently; yt-dlp's sequential requests are served from here. */
+class Prefetcher {
+  constructor(host) { this.host = host; this.reset(); }
+  reset() { this.items = []; this.byKey = new Map(); this.launched = 0; this.consumed = 0; this.n = 1; this.active = 0; this.gen = (this.gen || 0) + 1; }
+  static key(method, url, headers) { return `${(method || 'GET').toUpperCase()} ${url} ${headerValue(headers, 'range') || ''}`; }
+  start(items, n) {
+    this.reset();
+    this.items = items.map((it, idx) => ({ ...it, idx, key: Prefetcher.key('GET', it.url, it.headers) }));
+    this.n = Math.max(1, Math.min(n, 32));
+    this.pump();
+  }
+  pump() {
+    const gen = this.gen;
+    while (this.active < this.n && this.launched < this.items.length && this.launched < this.consumed + 2 * this.n) {
+      const item = this.items[this.launched++];
+      this.active++;
+      const p = this.host.requestNoCache({ method: 'GET', url: item.url, headers: item.headers, timeout: 60 })
+        .then(async (res) => {
+          const data = await res.body.readAll();
+          const body = new ByteQueue();
+          body.push(data);
+          body.end();
+          return { ...res, body, abort() {} };
+        });
+      p.catch(() => {}).finally(() => { if (gen === this.gen) { this.active--; this.pump(); } });
+      if (!this.byKey.has(item.key)) this.byKey.set(item.key, { idx: item.idx, promise: p });
+    }
+  }
+  take(req) {
+    if (!this.byKey.size || (req.method && req.method !== 'GET')) return null;
+    const key = Prefetcher.key(req.method, req.url, req.headers);
+    const hit = this.byKey.get(key);
+    if (!hit) return null;
+    this.byKey.delete(key);
+    this.consumed = Math.max(this.consumed, hit.idx + 1);
+    this.pump();
+    return hit.promise;
+  }
+}
+
+/* Run untrusted-ish JS (YouTube's player code via the yt-dlp-ejs solver) in a
+   throwaway worker with network APIs removed, capturing console output. */
+const SANDBOX_SRC = `
+'use strict';
+// Network-capable APIs are replaced by inert stand-ins with the same shape, so
+// code that merely references them (e.g. X.prototype) still loads, but any
+// attempt to actually use the network throws.
+(() => {
+  const blocked = (name) => function () { throw new Error(name + ' is disabled in the challenge sandbox'); };
+  for (const k of ['fetch', 'importScripts']) {
+    try { Object.defineProperty(self, k, { value: blocked(k), configurable: false, writable: false }); } catch (e) {}
+  }
+  for (const k of ['XMLHttpRequest', 'WebSocket', 'WebTransport', 'EventSource', 'BroadcastChannel', 'Worker', 'SharedWorker']) {
+    const C = blocked(k);
+    try { Object.defineProperty(self, k, { value: C, configurable: false, writable: false }); } catch (e) {}
+  }
+  for (const k of ['indexedDB', 'caches']) {
+    try { Object.defineProperty(self, k, { value: undefined, configurable: false, writable: false }); } catch (e) {}
+  }
+  try { if (self.navigator && navigator.sendBeacon) Object.defineProperty(navigator, 'sendBeacon', { value: blocked('sendBeacon') }); } catch (e) {}
+})();
+self.onmessage = (e) => {
+  const out = [], err = [];
+  const fmt = (a) => a.map((x) => typeof x === 'string' ? x : (() => { try { return JSON.stringify(x); } catch (_) { return String(x); } })()).join(' ');
+  const consoleShim = { log: (...a) => out.push(fmt(a)), info: (...a) => out.push(fmt(a)), warn: (...a) => err.push(fmt(a)), error: (...a) => err.push(fmt(a)), debug() {}, trace() {} };
+  try { (new Function('console', e.data))(consoleShim); }
+  catch (x) { err.push(String((x && x.stack) || x)); }
+  self.postMessage({ stdout: out.join('\\n'), stderr: err.join('\\n') });
+};`;
+let sandboxURL = null;
+
+export function runSandboxed(code, timeoutMs) {
+  sandboxURL = sandboxURL || URL.createObjectURL(new Blob([SANDBOX_SRC], { type: 'text/javascript' }));
+  return new Promise((resolve) => {
+    const w = new Worker(sandboxURL);
+    const t0 = performance.now();
+    const timer = setTimeout(() => { w.terminate(); resolve({ stdout: '', stderr: `JS sandbox timed out after ${timeoutMs} ms` }); }, timeoutMs);
+    w.onmessage = (e) => { clearTimeout(timer); w.terminate(); resolve({ ...e.data, ms: Math.round(performance.now() - t0) }); };
+    w.onerror = (e) => { clearTimeout(timer); w.terminate(); resolve({ stdout: '', stderr: `JS sandbox error: ${e.message}` }); };
+    w.postMessage(code);
+  });
+}

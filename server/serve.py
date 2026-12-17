@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""Static host + deliberately limited fetch proxy for yt-dlp-web.
+
+The browser app does all the real work. This server only:
+
+  1. serves the static files in ``web/`` (HTML/JS, Pyodide, the yt-dlp wheel, ...)
+  2. offers ``POST /proxy`` so the in-browser yt-dlp can fetch *small* things
+     (web pages, JSON APIs, manifests) from sites that do not send CORS
+     headers.  It is built so that it can NOT be used as a media relay:
+
+       * every upstream response is capped (default 8 MiB) and aborted beyond that
+       * audio/video content types and known media CDNs are refused outright
+       * a per-client token bucket limits requests and bytes per hour
+       * private / loopback / link-local destinations are refused (SSRF guard)
+
+Only the Python standard library is used, so it runs anywhere with Python 3.9+:
+
+    python3 server/serve.py --port 8000            # then open http://localhost:8000/
+
+Run ``python3 server/serve.py --help`` for the knobs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import http.client
+import http.server
+import ipaddress
+import json
+import mimetypes
+import os
+import posixpath
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+
+MIB = 1024 * 1024
+
+# Hosts whose responses are media payloads.  The proxy refuses them no matter
+# what the Content-Type says, so it never ends up carrying a video stream.
+MEDIA_HOST_SUFFIXES = (
+    'googlevideo.com',
+    'video.google.com',
+    'akamaized.net',      # very common media CDN; extend with --deny-host
+    'vod-adaptive-ak.vimeocdn.com',
+    'ttvnw.net',          # twitch video edge
+)
+MEDIA_CONTENT_PREFIXES = ('video/', 'audio/')
+MEDIA_CONTENT_TYPES = {
+    'application/octet-stream+media',
+    'video/mp2t',
+    'application/vnd.yt-ump',  # YouTube SABR/UMP stream
+}
+
+HOP_BY_HOP = {
+    'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+    'te', 'trailers', 'transfer-encoding', 'upgrade', 'host', 'content-length',
+    'accept-encoding', 'forwarded', 'x-forwarded-for', 'x-forwarded-host',
+    'x-forwarded-proto', 'x-real-ip', 'via',
+}
+
+
+class ProxyRefused(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class TokenBucket:
+    """Per-client limiter: ``rate`` tokens per ``period`` seconds, burst ``rate``."""
+
+    def __init__(self, rate: float, period: float):
+        self.rate = rate
+        self.period = period
+        self._state: dict[str, tuple[float, float]] = {}
+        self._lock = threading.Lock()
+
+    def take(self, key: str, amount: float = 1.0) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            tokens, last = self._state.get(key, (self.rate, now))
+            tokens = min(self.rate, tokens + (now - last) * self.rate / self.period)
+            if tokens < amount:
+                self._state[key] = (tokens, now)
+                return False
+            self._state[key] = (tokens - amount, now)
+            if len(self._state) > 10000:  # crude memory bound
+                self._state.clear()
+            return True
+
+
+def _host_matches(host: str, suffixes) -> bool:
+    host = host.lower().rstrip('.')
+    return any(host == s or host.endswith('.' + s) for s in suffixes)
+
+
+def _check_destination(url: str, cfg) -> urllib.parse.SplitResult:
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError as e:
+        raise ProxyRefused(400, f'bad url: {e}')
+    if parts.scheme not in ('http', 'https'):
+        raise ProxyRefused(400, f'scheme not allowed: {parts.scheme!r}')
+    host = parts.hostname
+    if not host:
+        raise ProxyRefused(400, 'url has no host')
+    if parts.port not in (None, 80, 443) and not cfg.allow_any_port:
+        raise ProxyRefused(403, f'port {parts.port} not allowed')
+    if _host_matches(host, MEDIA_HOST_SUFFIXES + tuple(cfg.deny_host)):
+        raise ProxyRefused(403, f'{host} serves media; this proxy never relays media. '
+                                'Fetch it from the browser (e.g. through the YouTube bridge).')
+    if cfg.allow_host and not _host_matches(host, cfg.allow_host):
+        raise ProxyRefused(403, f'{host} is not in the proxy allowlist')
+    if not cfg.allow_private:
+        try:
+            infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme == 'https' else 80))
+        except socket.gaierror as e:
+            # Behind an egress HTTP proxy we may not be able to resolve; let the
+            # proxy decide in that case, but literal IPs are still checked.
+            infos = []
+            if _is_ip_literal(host):
+                raise ProxyRefused(502, f'cannot resolve {host}: {e}')
+        addrs = {info[4][0] for info in infos}
+        if _is_ip_literal(host):
+            addrs.add(host.strip('[]'))
+        for addr in addrs:
+            ip = ipaddress.ip_address(addr.split('%')[0])
+            if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                    or ip.is_reserved or ip.is_unspecified):
+                raise ProxyRefused(403, f'{host} resolves to a non-public address')
+    return parts
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip('[]'))
+        return True
+    except ValueError:
+        return False
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    max_redirections = 10
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_destination(newurl, self.cfg)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _NoErrors(urllib.request.HTTPErrorProcessor):
+    """Return 4xx/5xx responses as ordinary responses (the client wants them)."""
+
+    def http_response(self, request, response):
+        return response
+
+    https_response = http_response
+
+
+def _decode_body(data: bytes, encoding: str) -> bytes:
+    for enc in reversed([e.strip().lower() for e in encoding.split(',') if e.strip()]):
+        if enc in ('gzip', 'x-gzip'):
+            data = gzip.decompress(data)
+        elif enc == 'deflate':
+            try:
+                data = zlib.decompress(data)
+            except zlib.error:
+                data = zlib.decompress(data, -zlib.MAX_WBITS)
+        elif enc in ('identity', ''):
+            pass
+        else:
+            raise ProxyRefused(502, f'unsupported content-encoding {enc!r}')
+    return data
+
+
+def proxy_fetch(envelope: dict, cfg) -> tuple[int, str, list, bytes]:
+    url = envelope.get('url')
+    method = (envelope.get('method') or 'GET').upper()
+    if not isinstance(url, str):
+        raise ProxyRefused(400, 'missing url')
+    if method not in ('GET', 'POST', 'HEAD', 'PUT', 'OPTIONS'):
+        raise ProxyRefused(400, f'method not allowed: {method}')
+    _check_destination(url, cfg)
+
+    body = None
+    if envelope.get('body_b64'):
+        body = base64.b64decode(envelope['body_b64'])
+
+    headers = {}
+    for k, v in envelope.get('headers') or []:
+        if k.lower() in HOP_BY_HOP or k.lower().startswith(('sec-', 'proxy-')):
+            continue
+        headers[k] = v
+    # We decode compressed bodies here so the browser side receives plain bytes.
+    headers['Accept-Encoding'] = 'gzip, deflate'
+    # Never fetch partial media through the proxy.
+    if 'Range' in headers or 'range' in {h.lower() for h in headers}:
+        raise ProxyRefused(403, 'range requests are media downloads; refused by design')
+
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    opener = urllib.request.build_opener(_CheckedRedirects(cfg), _NoErrors())
+    try:
+        resp = opener.open(req, timeout=cfg.timeout)
+    except urllib.error.URLError as e:
+        raise ProxyRefused(502, f'upstream error: {e.reason}')
+    except (http.client.HTTPException, OSError) as e:
+        raise ProxyRefused(502, f'upstream error: {e}')
+
+    with resp:
+        ctype = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+        if ctype.startswith(MEDIA_CONTENT_PREFIXES) or ctype in MEDIA_CONTENT_TYPES:
+            raise ProxyRefused(415, f'upstream returned media ({ctype}); this proxy never relays media')
+        declared = resp.headers.get('Content-Length')
+        if declared and declared.isdigit() and int(declared) > cfg.max_bytes:
+            raise ProxyRefused(413, f'upstream body is {int(declared)} bytes; proxy cap is {cfg.max_bytes}')
+        chunks, total = [], 0
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cfg.max_bytes:
+                raise ProxyRefused(413, f'upstream body exceeds proxy cap of {cfg.max_bytes} bytes')
+            chunks.append(chunk)
+        data = b''.join(chunks)
+        out_headers = []
+        encoding = ''
+        for k, v in resp.headers.items():
+            lk = k.lower()
+            if lk == 'content-encoding':
+                encoding = v
+                continue
+            if lk in ('content-length', 'transfer-encoding', 'connection'):
+                continue
+            out_headers.append([k, v])
+        if encoding:
+            data = _decode_body(data, encoding)
+            if len(data) > cfg.max_bytes * 4:
+                raise ProxyRefused(413, 'decompressed body too large')
+        return resp.status, resp.geturl(), out_headers, data
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    server_version = 'yt-dlp-web/1'
+    cfg = None
+    req_bucket: TokenBucket = None
+    byte_bucket: TokenBucket = None
+
+    extensions_map = {
+        **http.server.SimpleHTTPRequestHandler.extensions_map,
+        '.wasm': 'application/wasm',
+        '.mjs': 'text/javascript',
+        '.js': 'text/javascript',
+        '.json': 'application/json',
+        '.whl': 'application/zip',
+        '.zip': 'application/zip',
+        '.tar': 'application/x-tar',
+        '.data': 'application/octet-stream',
+        '.py': 'text/x-python',
+        '.svg': 'image/svg+xml',
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=self.cfg.root, **kwargs)
+
+    # ---- logging: never log query strings (they may contain signatures) ----
+    def log_message(self, fmt, *args):
+        if self.cfg.quiet:
+            return
+        sys.stderr.write('%s - %s\n' % (self.address_string(), fmt % args))
+
+    def _client_key(self) -> str:
+        if self.cfg.trust_forwarded:
+            fwd = self.headers.get('X-Forwarded-For')
+            if fwd:
+                return fwd.split(',')[0].strip()
+        return self.client_address[0]
+
+    def end_headers(self):
+        if self.cfg.cors_origin:
+            self.send_header('Access-Control-Allow-Origin', self.cfg.cors_origin)
+            self.send_header('Vary', 'Origin')
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith('/vendor/'):
+            self.send_header('Cache-Control', 'public, max-age=604800')
+        elif not path.startswith('/proxy'):
+            self.send_header('Cache-Control', 'no-cache')
+        if path.endswith('sw.js'):
+            self.send_header('Service-Worker-Allowed', '/')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        super().end_headers()
+
+    def _json(self, status: int, obj: dict):
+        data = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        if self.cfg.cors_origin:
+            self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+            self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+            self.send_header('Access-Control-Expose-Headers',
+                             'X-Proxy-Status, X-Proxy-Url, X-Proxy-Headers')
+        self.end_headers()
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == '/proxy':
+            return self._json(200, {
+                'enabled': not self.cfg.no_proxy,
+                'max_bytes': self.cfg.max_bytes,
+                'refuses': 'audio/video payloads, Range requests, media CDNs, private addresses',
+            })
+        return super().do_GET()
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path != '/proxy':
+            return self._json(404, {'error': 'not found'})
+        if self.cfg.no_proxy:
+            return self._json(403, {'error': 'proxy disabled on this server'})
+        client = self._client_key()
+        if not self.req_bucket.take(client):
+            return self._json(429, {'error': 'proxy request rate limit reached'})
+        length = int(self.headers.get('Content-Length') or 0)
+        if length > self.cfg.max_request_bytes:
+            return self._json(413, {'error': 'request too large'})
+        try:
+            envelope = json.loads(self.rfile.read(length) or b'{}')
+            status, final_url, headers, data = proxy_fetch(envelope, self.cfg)
+        except ProxyRefused as e:
+            return self._json(e.status, {'error': e.message})
+        except (ValueError, json.JSONDecodeError) as e:
+            return self._json(400, {'error': f'bad envelope: {e}'})
+        if not self.byte_bucket.take(client, len(data)):
+            return self._json(429, {'error': 'proxy byte budget for this hour exhausted'})
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('X-Proxy-Status', str(status))
+        self.send_header('X-Proxy-Url', urllib.parse.quote(final_url, safe=':/?&=%#@+,;~!$\'()*[]'))
+        self.send_header('X-Proxy-Headers', json.dumps(headers, ensure_ascii=True))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def translate_path(self, path):
+        # SimpleHTTPRequestHandler already normalises; refuse dotfiles too.
+        p = super().translate_path(path)
+        rel = os.path.relpath(p, self.cfg.root)
+        if any(part.startswith('.') for part in rel.split(os.sep) if part not in ('.', '..')):
+            return os.path.join(self.cfg.root, '__nonexistent__')
+        return p
+
+
+def main(argv=None):
+    here = os.path.dirname(os.path.abspath(__file__))
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--root', default=os.path.join(here, '..', 'web'), help='directory to serve (default: ../web)')
+    ap.add_argument('--host', default='127.0.0.1')
+    ap.add_argument('--port', type=int, default=8000)
+    ap.add_argument('--max-bytes', type=int, default=8 * MIB, help='cap per proxied response (default 8 MiB)')
+    ap.add_argument('--max-request-bytes', type=int, default=2 * MIB)
+    ap.add_argument('--requests-per-minute', type=float, default=240)
+    ap.add_argument('--bytes-per-hour', type=float, default=256 * MIB, help='proxy egress budget per client')
+    ap.add_argument('--timeout', type=float, default=25)
+    ap.add_argument('--allow-host', action='append', default=[], help='restrict proxy to these host suffixes (repeatable)')
+    ap.add_argument('--deny-host', action='append', default=[], help='extra media host suffixes to refuse (repeatable)')
+    ap.add_argument('--allow-private', action='store_true', help='allow proxying to private/loopback addresses (unsafe)')
+    ap.add_argument('--allow-any-port', action='store_true')
+    ap.add_argument('--no-proxy', action='store_true', help='static hosting only')
+    ap.add_argument('--cors-origin', default='', help='set if the app is served from another origin')
+    ap.add_argument('--trust-forwarded', action='store_true', help='rate-limit by X-Forwarded-For (behind a reverse proxy)')
+    ap.add_argument('--quiet', action='store_true')
+    cfg = ap.parse_args(argv)
+    cfg.root = os.path.abspath(cfg.root)
+
+    Handler.cfg = cfg
+    Handler.req_bucket = TokenBucket(cfg.requests_per_minute, 60)
+    Handler.byte_bucket = TokenBucket(cfg.bytes_per_hour, 3600)
+    mimetypes.add_type('application/wasm', '.wasm')
+
+    srv = http.server.ThreadingHTTPServer((cfg.host, cfg.port), Handler)
+    srv.daemon_threads = True
+    print(f'yt-dlp-web: serving {cfg.root} on http://{cfg.host}:{cfg.port}/ '
+          f'(proxy {"off" if cfg.no_proxy else f"on, cap {cfg.max_bytes} B/response"})', file=sys.stderr)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()

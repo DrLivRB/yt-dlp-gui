@@ -1,0 +1,185 @@
+/* Pyodide worker: runs the real yt-dlp.
+ *
+ * Talks to the page with postMessage. Python's synchronous host calls are
+ * implemented either with JSPI (Python stack suspended while a promise settles)
+ * or with a synchronous XHR answered by the service worker (sw.js).
+ */
+const PY_FILES = ['__init__.py', 'host.py', 'rh.py', 'jsc.py', 'fd.py', 'ffmpeg.py', 'cli.py'];
+const LIB_DIR = '/lib/ytdlp';
+const DOWNLOADS = '/downloads';
+
+let pyodide = null;
+let runFn = null;
+let cfg = null;
+let seq = 0;
+const replies = new Map();
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function post(msg, transfer) { self.postMessage(msg, transfer || []); }
+function status(text, extra) { post({ type: 'status', text, ...extra }); }
+
+/* ---- frame codec shared with app.js: [u32 headerLen][header JSON][payload] ---- */
+function encodeFrame(header, data) {
+  const h = enc.encode(JSON.stringify(header));
+  const out = new Uint8Array(4 + h.length + (data ? data.byteLength : 0));
+  new DataView(out.buffer).setUint32(0, h.length, true);
+  out.set(h, 4);
+  if (data) out.set(data, 4 + h.length);
+  return out;
+}
+function decodeFrame(buf) {
+  const u8 = new Uint8Array(buf);
+  const n = new DataView(u8.buffer, u8.byteOffset).getUint32(0, true);
+  const header = JSON.parse(dec.decode(u8.subarray(4, 4 + n)));
+  const data = u8.byteLength > 4 + n ? u8.slice(4 + n) : null;
+  return { header, data };
+}
+
+/* ---- the object Python sees as js.ytdlpHost ---- */
+self.ytdlpHost = {
+  mode: 'jspi',
+  notify(kind, payloadJson) {
+    post({ type: 'notify', kind, payload: JSON.parse(payloadJson) });
+  },
+  async callAsync(op, metaJson, data) {
+    let res = await hostRoundTrip(op, metaJson, data);
+    while (res.meta && res.meta.startsWith('{"__pending"')) {
+      res = await hostRoundTrip('__wait', res.meta, null);
+    }
+    return res;
+  },
+  callSync(op, metaJson, data) {
+    let res = syncRoundTrip(op, metaJson, data);
+    // The page answers long operations with {"__pending": token}; poll until done.
+    // (Keeps each service-worker fetch event short-lived.)
+    while (res.meta && res.meta.startsWith('{"__pending"')) {
+      res = syncRoundTrip('__wait', res.meta, null);
+    }
+    return res;
+  },
+};
+
+function hostRoundTrip(op, metaJson, data) {
+  const id = ++seq;
+  const bytes = data ? (data instanceof Uint8Array ? data.slice() : new Uint8Array(data)) : null;
+  return new Promise((resolve) => {
+    replies.set(id, resolve);
+    post({ type: 'host', id, op, meta: metaJson, data: bytes }, bytes ? [bytes.buffer] : []);
+  });
+}
+
+function syncRoundTrip(op, metaJson, data) {
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', `${cfg.syncPrefix}${cfg.pageId}/${++seq}`, false);
+  xhr.responseType = 'arraybuffer';
+  const bytes = data ? (data instanceof Uint8Array ? data : new Uint8Array(data)) : null;
+  try {
+    xhr.send(encodeFrame({ op, meta: metaJson }, bytes));
+  } catch (e) {
+    return { meta: JSON.stringify({ error: `sync channel failed: ${e.message || e}`, kind: 'transport' }), data: null };
+  }
+  if (xhr.status !== 200 || !xhr.response) {
+    return { meta: JSON.stringify({ error: `sync channel HTTP ${xhr.status}`, kind: 'transport' }), data: null };
+  }
+  const { header, data: payload } = decodeFrame(xhr.response);
+  return { meta: header.meta, data: payload };
+}
+
+/* ---- boot ---- */
+async function boot(config) {
+  cfg = config;
+  self.ytdlpHost.mode = cfg.mode;
+  const t0 = performance.now();
+  status('loading Pyodide…');
+  const { loadPyodide } = await import(cfg.pyodideURL + 'pyodide.mjs');
+  pyodide = await loadPyodide({
+    indexURL: cfg.pyodideURL,
+    stdout: (s) => post({ type: 'notify', kind: 'out', payload: { stream: 'stdout', text: s + '\n' } }),
+    stderr: (s) => post({ type: 'notify', kind: 'out', payload: { stream: 'stderr', text: s + '\n' } }),
+  });
+  status('loading yt-dlp…');
+  const [ytdlp, ejs] = await Promise.all([fetchBytes(cfg.ytdlpURL), fetchBytes(cfg.ejsURL)]);
+  pyodide.FS.mkdirTree(LIB_DIR);
+  pyodide.unpackArchive(ytdlp, 'zip', { extractDir: LIB_DIR });
+  pyodide.unpackArchive(ejs, 'zip', { extractDir: LIB_DIR });
+  pyodide.FS.mkdirTree(`${LIB_DIR}/ytdlp_web`);
+  await Promise.all(PY_FILES.map(async (f) => {
+    const text = await (await fetch(`${cfg.pyURL}ytdlp_web/${f}`, { cache: 'no-cache' })).text();
+    pyodide.FS.writeFile(`${LIB_DIR}/ytdlp_web/${f}`, text);
+  }));
+  pyodide.FS.mkdirTree(DOWNLOADS);
+  status('importing yt-dlp…');
+  await pyodide.runPythonAsync(`
+import sys
+sys.path.insert(0, ${JSON.stringify(LIB_DIR)})
+import ytdlp_web
+ytdlp_web.install()
+import yt_dlp.version
+`);
+  const run = pyodide.pyimport('ytdlp_web').run;
+  runFn = (cfg.mode === 'jspi' && run.callPromising) ? (cmd, ck) => run.callPromising(cmd, ck) : async (cmd, ck) => run(cmd, ck);
+  const version = pyodide.runPython('yt_dlp.version.__version__');
+  const pyver = pyodide.runPython('import sys; sys.version.split()[0]');
+  post({ type: 'ready', ytdlp: version, python: pyver, pyodide: pyodide.version, ms: Math.round(performance.now() - t0) });
+}
+
+async function fetchBytes(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+function listFiles(dir = DOWNLOADS, out = []) {
+  for (const name of pyodide.FS.readdir(dir)) {
+    if (name === '.' || name === '..') continue;
+    const path = `${dir}/${name}`;
+    const st = pyodide.FS.stat(path);
+    if (pyodide.FS.isDir(st.mode)) listFiles(path, out);
+    else out.push({ path, size: st.size, mtime: st.mtime instanceof Date ? st.mtime.getTime() : st.mtime });
+  }
+  return out;
+}
+
+self.onmessage = async (ev) => {
+  const m = ev.data;
+  try {
+    switch (m.type) {
+      case 'init':
+        await boot(m.config);
+        break;
+      case 'host-reply': {
+        const resolve = replies.get(m.id);
+        if (resolve) { replies.delete(m.id); resolve({ meta: m.meta, data: m.data }); }
+        break;
+      }
+      case 'run': {
+        let cookiePath = null;
+        if (m.cookies) {
+          cookiePath = '/tmp/ytdlp-web-cookies.txt';
+          pyodide.FS.mkdirTree('/tmp');
+          pyodide.FS.writeFile(cookiePath, m.cookies);
+        }
+        const code = await runFn(m.command, cookiePath);
+        if (cookiePath) { try { pyodide.FS.unlink(cookiePath); } catch { /* already gone */ } }
+        post({ type: 'done', id: m.id, code, files: listFiles() });
+        break;
+      }
+      case 'list':
+        post({ type: 'files', files: listFiles() });
+        break;
+      case 'read-file': {
+        const data = pyodide.FS.readFile(m.path);
+        post({ type: 'file-data', id: m.id, path: m.path, data }, [data.buffer]);
+        break;
+      }
+      case 'delete-file':
+        pyodide.FS.unlink(m.path);
+        post({ type: 'files', files: listFiles() });
+        break;
+    }
+  } catch (e) {
+    post({ type: 'fatal', where: m.type, id: m.id, message: String(e && e.stack || e) });
+  }
+};
