@@ -219,6 +219,13 @@ self.onmessage = async (ev) => {
         }
         break;
       }
+      case 'write-file': {
+        const dir = m.path.slice(0, m.path.lastIndexOf('/')) || '/';
+        pyodide.FS.mkdirTree(dir);
+        pyodide.FS.writeFile(m.path, new Uint8Array(m.data));
+        post({ type: 'written', id: m.id, path: m.path, size: m.data.byteLength });
+        break;
+      }
       case 'delete-file':
         pyodide.FS.unlink(m.path);
         post({ type: 'files', files: listFiles() });

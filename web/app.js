@@ -244,6 +244,9 @@ function onWorkerMessage(ev) {
       if (w) { fileWaiters.delete(m.id); w.resolve({ parts: w.parts, size: m.size }); }
       break;
     }
+    case 'written':
+      term.sys(`[files] uploaded ${m.path} (${fmtSize(m.size)}) — refer to it by that path in your command`);
+      break;
     case 'fatal':
       term.sys(`[runtime] ${m.where} failed: ${m.message}`, 'err');
       if (m.where === 'init') pill('#st-runtime', 'failed to load', 'bad');
@@ -376,6 +379,15 @@ async function main() {
   $('#auto-save').onchange = (e) => { settings.autoSave = e.target.checked; saveSettings(); };
   $('#share-login').onchange = (e) => { settings.shareLogin = e.target.checked; saveSettings(); };
 
+  $('#upload').addEventListener('change', async (e) => {
+    for (const file of e.target.files) {
+      if (!worker) break;
+      const data = await file.arrayBuffer();
+      const safe = file.name.replace(/[\/\0]/g, '_');
+      worker.postMessage({ type: 'write-file', id: ++fileSeq, path: `/uploads/${safe}`, data }, [data]);
+    }
+    e.target.value = '';
+  });
   $('#cmd-form').addEventListener('submit', (e) => { e.preventDefault(); startRun($('#cmd').value.trim()); });
   $('#stop').addEventListener('click', () => { host.interrupt = true; term.sys('[stop] stopping after the current request…', 'warn'); });
   document.querySelectorAll('.quick button').forEach((b) => b.addEventListener('click', () => { $('#cmd').value = b.dataset.cmd; }));
