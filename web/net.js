@@ -268,14 +268,32 @@ export class Bridge extends EventTarget {
     const body = new ByteQueue();
     return new Promise((resolve, reject) => {
       let settled = false;
+      // Watchdogs: a bridge tab that navigated away or was discarded never
+      // answers and isn't "closed" either, so don't wait forever.
+      const headLimit = ((req.timeout || 30) + 15) * 1000;
+      let lastActivity = performance.now();
+      const watchdog = setInterval(() => {
+        const idle = performance.now() - lastActivity;
+        if (!settled && idle > headLimit) entry.fail(new NetError('YouTube bridge did not answer (is the bridge tab still open on robots.txt?)'));
+        else if (settled && !body.done && idle > 90000) entry.fail(new NetError('YouTube bridge stopped sending data for 90 s'));
+        if (body.done) clearInterval(watchdog);
+      }, 5000);
+      const origPush = body.push.bind(body);
+      body.push = (chunk) => { lastActivity = performance.now(); origPush(chunk); };
       const entry = {
         win: this.win,
         body,
         onHead: (m) => {
+          lastActivity = performance.now();
           settled = true;
           resolve({ status: m.status, statusText: m.statusText, url: m.url || req.url, headers: m.headers, route: 'bridge', body, abort: () => { if (!entry.win.closed) this._send({ type: 'abort', id }, null, entry.win); } });
         },
-        fail: (err) => { if (!settled) { settled = true; reject(err); } body.fail(err); },
+        fail: (err) => {
+          clearInterval(watchdog);
+          if (this.reqs.get(id) === entry) this.reqs.delete(id);
+          if (!settled) { settled = true; reject(err); }
+          if (!body.done) body.fail(err);
+        },
       };
       this.reqs.set(id, entry);
       const data = req.body && req.body.byteLength ? req.body.slice().buffer : undefined;

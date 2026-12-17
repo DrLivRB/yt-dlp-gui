@@ -180,6 +180,10 @@ async function chooseChannel() {
 async function setupServiceWorker(pageId) {
   const reg = await navigator.serviceWorker.register('sw.js', { scope: './' });
   await navigator.serviceWorker.ready;
+  if (!navigator.serviceWorker.controller && reg.active) {
+    // First visit or Shift+Reload: ask the active worker to claim this page.
+    reg.active.postMessage({ type: 'ytdlp-claim' });
+  }
   if (!navigator.serviceWorker.controller) {
     await new Promise((resolve) => {
       navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true });

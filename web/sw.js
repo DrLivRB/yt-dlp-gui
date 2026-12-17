@@ -17,7 +17,10 @@ self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim(
 self.addEventListener('message', (event) => {
   const m = event.data;
   if (!m || typeof m !== 'object') return;
-  if (m.type === 'ytdlp-register' && event.source) {
+  if (m.type === 'ytdlp-claim') {
+    // After a hard reload (Shift+Reload) the page starts uncontrolled; take it over.
+    event.waitUntil(self.clients.claim());
+  } else if (m.type === 'ytdlp-register' && event.source) {
     pages.set(m.pageId, event.source.id);
     event.source.postMessage({ type: 'ytdlp-registered', pageId: m.pageId });
   } else if (m.type === 'ytdlp-sync-reply') {

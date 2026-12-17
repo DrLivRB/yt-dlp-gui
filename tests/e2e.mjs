@@ -24,7 +24,8 @@ const OUT = path.join(ROOT, 'tests', 'output');
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
 const CHANNEL = opt('channel', 'auto');
-const CMD = opt('cmd', 'yt-dlp -f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ');
+const CMDS = args.flatMap((a, i) => (a === '--cmd' ? [args[i + 1]] : []));
+if (!CMDS.length) CMDS.push('yt-dlp -f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ');
 const PORT = Number(opt('port', 8790));
 const TIMEOUT = Number(opt('timeout', 300)) * 1000;
 const NO_BRIDGE = args.includes('--no-bridge');
@@ -114,19 +115,22 @@ async function waitForServer() {
     console.log('saved:', file, fs.statSync(file).size, 'bytes');
   });
 
-  const t1 = Date.now();
-  const result = await Promise.race([
-    page.evaluate((cmd) => window.ytdlpWeb.run(cmd), CMD),
-    new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), TIMEOUT)),
-  ]).catch((e) => ({ code: 'timeout', error: e.message }));
-  const secs = ((Date.now() - t1) / 1000).toFixed(1);
+  let result = { code: 0 };
+  for (const CMD of CMDS) {
+    const t1 = Date.now();
+    result = await Promise.race([
+      page.evaluate((cmd) => window.ytdlpWeb.run(cmd), CMD),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), TIMEOUT)),
+    ]).catch((e) => ({ code: 'timeout', error: e.message }));
+    console.log(`$ ${CMD}\n  -> exit code: ${result.code} in ${((Date.now() - t1) / 1000).toFixed(1)} s; files in tab: ${JSON.stringify((result.files || []).map((f) => [f.path, f.size]))}`);
+    if (result.code !== 0) break;
+  }
   await page.waitForTimeout(1500); // let auto-save downloads land
   const out = await page.evaluate(() => document.querySelector('#out').innerText);
   fs.writeFileSync(path.join(OUT, 'terminal.txt'), out);
   console.log('---- terminal (tail) ----');
   console.log(out.split('\n').slice(-40).join('\n'));
   console.log('-------------------------');
-  console.log(`exit code: ${result.code} in ${secs} s; files in tab: ${JSON.stringify(result.files || [])}`);
   console.log(`downloads saved: ${downloads.length}`);
   await browser.close();
   stop();
