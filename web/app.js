@@ -324,10 +324,20 @@ function renderFiles(files) {
 function toNetscape(cookieString) {
   const lines = ['# Netscape HTTP Cookie File', '# from the yt-dlp-web bridge (www.youtube.com, non-HttpOnly cookies only)'];
   const expires = Math.floor(Date.now() / 1000) + 3600;
+  const names = new Set();
   for (const pair of cookieString.split(/;\s*/)) {
     const i = pair.indexOf('=');
     if (i <= 0) continue;
+    names.add(pair.slice(0, i));
     lines.push(['.youtube.com', 'TRUE', '/', 'TRUE', expires, pair.slice(0, i), pair.slice(i + 1)].join('\t'));
+  }
+  // yt-dlp only treats the session as logged in if LOGIN_INFO is in its jar
+  // (extractor/youtube/_base.py _has_auth_cookies), but LOGIN_INFO is HttpOnly
+  // and invisible to the bridge. A placeholder satisfies the check; it never
+  // reaches YouTube, because pages cannot set the Cookie header. The browser
+  // sends the real LOGIN_INFO itself (credentials: 'include' in the bridge).
+  if (!names.has('LOGIN_INFO') && ['SAPISID', '__Secure-1PAPISID', '__Secure-3PAPISID'].some((n) => names.has(n))) {
+    lines.push(['.youtube.com', 'TRUE', '/', 'TRUE', expires, 'LOGIN_INFO', 'httponly-sent-by-browser'].join('\t'));
   }
   return lines.join('\n') + '\n';
 }

@@ -133,10 +133,16 @@ Consequences:
   without a PO-token plugin.
   - A BotGuard provider could run in the bridge: `jnn-pa.googleapis.com` grants
     CORS to the youtube.com origin (verified). It isn't implemented.
-- The **"use my YouTube login"** path (cookies via the bridge) is implemented but
-  **untested** (no test account). It sends this browser's youtube.com cookies with
-  bridge requests and hands yt-dlp the non-HttpOnly ones, such as `SAPISID`, so it
-  can sign requests. Only enable it if you understand that.
+- The **"use my YouTube login"** path (cookies via the bridge) is implemented,
+  but a real logged-in download is **untested** (no test account).
+  - It sends this browser's youtube.com cookies with bridge requests.
+  - It hands yt-dlp the non-HttpOnly cookies, such as `SAPISID`, plus a
+    placeholder `LOGIN_INFO` so yt-dlp treats the session as logged in. Verified:
+    yt-dlp reports `is_authenticated` and builds `SAPISIDHASH`.
+  - Only enable it if you understand that it uses your account's cookies.
+- **SABR-only formats are skipped**, the same as desktop yt-dlp 2026.12.12. If
+  YouTube moves the clients used here to SABR-only, downloads would need a SABR
+  client like the one YMusic ships. See HOW-IT-WORKS §8.
 - If YouTube rate-limits your IP, `/watch` redirects to the "confirm you're not a
   bot" page. The bridge reports this explicitly. yt-dlp continues with other
   clients, the same as desktop. This sandbox's datacenter IP hits it every time.

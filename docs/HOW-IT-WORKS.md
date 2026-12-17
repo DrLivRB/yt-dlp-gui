@@ -177,6 +177,13 @@ things:
   cookies such as `SAPISID`; yt-dlp loads them through `--cookies` and signs
   requests with `SAPISIDHASH`.
 
+yt-dlp only considers itself logged in when `LOGIN_INFO` is in its cookie jar
+(`_has_auth_cookies`), and `LOGIN_INFO` is HttpOnly. The app therefore adds a
+placeholder `LOGIN_INFO` to that cookie file. The placeholder never reaches
+YouTube, because a page can't set the `Cookie` header; the browser sends the
+real one. Verified: yt-dlp then reports `is_authenticated` and builds the
+`SAPISIDHASH` header. A live logged-in download was not tested.
+
 ## 6. Data path and memory
 
 Media bytes flow:
@@ -203,3 +210,32 @@ returns the body with `X-Proxy-Status`, `X-Proxy-Url` and `X-Proxy-Headers`
 - more than 240 requests/min or 256 MiB/hour per client.
 
 It decompresses gzip/deflate itself, so the page receives plain bytes.
+
+## 8. Comparison: YMusic
+
+The YMusic app (open source as
+[ymusic-io/YMusicV4](https://github.com/ymusic-io/YMusicV4); commit `ea69b06`
+read, December 2026) solves the same problems on the user's own device.
+
+- **Auth:** only the user's real Google cookies.
+  - On Android these come from a WebView sign-in, so HttpOnly cookies are
+    included.
+  - On desktop they are pasted, or handed over from the phone by QR.
+  - YMusic computes `SAPISIDHASH`, takes `X-Goog-AuthUser` from ytcfg
+    `SESSION_INDEX`, and sends one consistent User-Agent.
+  - It has no OAuth. yt-dlp also removed YouTube OAuth, in November 2024.
+  - The bridge's "use my login" is the browser equivalent. It is arguably
+    simpler, because the browser attaches the HttpOnly cookies itself.
+- **Streams:** YMusic runs YouTube's real WEB player headless, in QuickJS with a
+  faked browser environment. It mints a BotGuard PO token through
+  `jnn-pa.googleapis.com` and downloads with its own **SABR/UMP** client, one
+  sequential session with no parallel ranges.
+  - IP binding is never an issue for it, because every request leaves from the
+    user's device, which is what the bridge achieves here.
+- **Lesson for us:** if yt-dlp's `tv_samsung`/`visionos` clients stop yielding
+  formats, the fallback is the WEB client. That needs two things:
+  1. a PO-token provider backed by the bridge. BotGuard would run natively in the
+     youtube.com tab, and `jnn-pa` grants CORS there (verified).
+  2. a SABR downloader. yt-dlp 2026.12.12 has none and skips SABR-only formats.
+
+  Neither is implemented here.
