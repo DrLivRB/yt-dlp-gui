@@ -92,12 +92,13 @@ def install():
         return
     _patch_environment()
 
-    from . import ffmpeg, fd, jsc, rh
+    from . import ffmpeg, fd, jsc, rh, youtube
 
     rh.install_exclusive()
     jsc.install()
     fd.install()
     ffmpeg.install()
+    youtube.install()
     _patch_ytdl_hooks()
     _installed = True
 

@@ -34,7 +34,8 @@ const APP = `http://localhost:${PORT}/`;
 
 fs.mkdirSync(OUT, { recursive: true });
 
-const server = spawn('python3', [path.join(ROOT, 'server/serve.py'), '--port', String(PORT), '--quiet'], {
+const SERVER_ARGS = args.includes('--static-only') ? ['--no-proxy'] : [];
+const server = spawn('python3', [path.join(ROOT, 'server/serve.py'), '--port', String(PORT), '--quiet', ...SERVER_ARGS], {
   stdio: ['ignore', 'inherit', 'inherit'],
   env: { ...process.env, SSL_CERT_FILE: process.env.SSL_CERT_FILE || '/root/.ccr/ca-bundle.crt' },
 });

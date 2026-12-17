@@ -54,12 +54,14 @@ Consequences:
   learn from proxied responses.
 - **YouTube's TV client config (`/tv`) is User-Agent dependent.** With a desktop
   browser UA it returns a 5.7 KB landing page without the TV player. With a TV UA
-  it returns the 222 KB app page (verified). That single small HTML page therefore
-  goes through the server proxy with yt-dlp's TV User-Agent. The player API call
-  and all media still go through the bridge. On a static-only host (no proxy),
-  yt-dlp falls back to the player named in the watch page. That fallback is
-  reasoned, not verified, because this sandbox's IP gets YouTube's bot-check page
-  for `/watch`.
+  it returns the 222 KB app page (verified). Two workarounds are in place:
+  - With the proxy available, that one small HTML page goes through it with
+    yt-dlp's TV User-Agent.
+  - Otherwise the plugin reads the current player ID from `/iframe_api`, which is
+    UA-independent, and uses its TV variant. **Verified with `--no-proxy`
+    (static hosting only): the target command still gives the byte-identical
+    file.**
+  - Firefox honours a page-set User-Agent, so it needs neither.
 - `--proxy` is rejected: a browser can't use an arbitrary proxy.
 
 ## 3. Other sites
@@ -114,15 +116,15 @@ Consequences:
 
 ## 6. Browser support
 
-- **Verified:** Chromium 158, with both sync channels (JSPI and the
-  service-worker fallback), the bookmarklet tab, the userscript iframe, and the
-  manual Save.
-- **Not tested:** Firefox, Safari, mobile browsers.
-  - Firefox and Safari don't ship JSPI as of this writing, as far as I know (not
-    verified), so they would use the service-worker channel.
+- **Verified:** the target command is byte-identical in
+  - **Chromium 158**: JSPI and service-worker channels, bookmarklet tab and
+    userscript iframe;
+  - **Firefox 155**: both channels, bookmarklet tab.
+- **Not tested:** Safari/WebKit (it couldn't launch in the test sandbox) and
+  mobile browsers.
+  - Safari is believed to lack JSPI, so it would use the service-worker channel.
   - That channel needs a **secure context** (HTTPS or `localhost`) and a browser
     that routes a dedicated worker's synchronous XHR through the service worker.
-    Chromium does this; for others it is untested.
 - WebAssembly and module workers are required, so very old browsers won't work.
 
 ## 7. YouTube specifics
@@ -159,7 +161,7 @@ Consequences:
 - Defaults are 240 requests/min and 256 MiB/hour per client IP. Set
   `--trust-forwarded` behind a reverse proxy, or every client shares one bucket.
 - You can host **static only** (`--no-proxy`, or any static host). YouTube via
-  the bridge still works, except for the `/tv` caveat in §2. Other sites then need
+  the bridge still works fully (verified, byte-identical). Other sites then need
   CORS on their pages too.
 
 ## 9. Security model

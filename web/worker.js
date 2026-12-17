@@ -4,7 +4,7 @@
  * implemented either with JSPI (Python stack suspended while a promise settles)
  * or with a synchronous XHR answered by the service worker (sw.js).
  */
-const PY_FILES = ['__init__.py', 'host.py', 'rh.py', 'jsc.py', 'fd.py', 'ffmpeg.py', 'cli.py'];
+const PY_FILES = ['__init__.py', 'host.py', 'rh.py', 'jsc.py', 'fd.py', 'ffmpeg.py', 'youtube.py', 'cli.py'];
 const LIB_DIR = '/lib/ytdlp';
 const DOWNLOADS = '/downloads';
 

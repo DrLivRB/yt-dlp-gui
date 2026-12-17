@@ -10,8 +10,12 @@ yt-dlp -f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ
 
 Typed into the page, this produces **the same file, byte for byte**, as desktop
 yt-dlp. Tested: sha256 `104ef873…0ee1e`, 11,829,048 bytes, fetched as 10 parallel
-ranges. The video bytes travel from YouTube straight to your browser. The
-server only hosts static files plus a tiny, capped proxy that refuses media.
+ranges, in Chromium and Firefox.
+- The video bytes travel from YouTube straight to your browser.
+- For YouTube the server only has to **host the static files**; this was
+  verified with the proxy switched off.
+- A small capped proxy, which refuses media, is optional. It helps other sites
+  whose pages lack CORS.
 
 > What doesn't work, and why: **[docs/SHORTCOMINGS.md](docs/SHORTCOMINGS.md)**.
 > How it works, with the measurements behind each decision: **[docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md)**.
@@ -95,7 +99,7 @@ All runs used headless Chromium 158 against live YouTube, through
 
 | Command | Result |
 |---|---|
-| `-f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ` | byte-identical to desktop yt-dlp (JSPI and service-worker channels; bookmarklet tab and userscript iframe) |
+| `-f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ` | byte-identical to desktop yt-dlp. Chromium 158: JSPI and service-worker channels, bookmarklet tab and userscript iframe, with and without the proxy. Firefox 155: both channels. |
 | `-f 233 -N 10 …` (HLS, 38 fragments) | byte-identical to desktop |
 | `-f 'bv*[height<=360][ext=mp4]+ba[ext=m4a]'` | merged by ffmpeg.wasm (AV1 + AAC) |
 | `-x --audio-format mp3` | Opus → MP3 via ffmpeg.wasm |
@@ -107,6 +111,8 @@ All runs used headless Chromium 158 against live YouTube, through
 python3 -m unittest discover -s tests             # plugin unit tests (fake JS host, vendored yt-dlp)
 node tests/e2e.mjs                                # full browser run of the target command
 node tests/e2e.mjs --channel sw --embedded --cmd "yt-dlp -F https://youtu.be/dQw4w9WgXcQ"
+node tests/e2e.mjs --static-only                  # server with --no-proxy
+PLAYWRIGHT_BROWSERS_PATH=… node tests/e2e.mjs --browser firefox
 ```
 
 `tests/e2e.mjs` starts the server and opens the app in Chromium. It then
