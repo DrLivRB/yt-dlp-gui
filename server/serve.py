@@ -53,6 +53,13 @@ MEDIA_HOST_SUFFIXES = (
     'ttvnw.net',          # twitch video edge
 )
 MEDIA_CONTENT_PREFIXES = ('video/', 'audio/')
+# Playlists/manifests are small text files that happen to use audio/* or
+# application/* types; they are allowed (still under the size cap).
+MANIFEST_CONTENT_TYPES = {
+    'application/vnd.apple.mpegurl', 'application/x-mpegurl', 'audio/mpegurl',
+    'audio/x-mpegurl', 'application/dash+xml', 'video/vnd.mpeg.dash.mpd',
+    'application/f4m+xml', 'audio/x-scpls',
+}
 MEDIA_CONTENT_TYPES = {
     'application/octet-stream+media',
     'video/mp2t',
@@ -218,7 +225,8 @@ def proxy_fetch(envelope: dict, cfg) -> tuple[int, str, list, bytes]:
 
     with resp:
         ctype = (resp.headers.get('Content-Type') or '').split(';')[0].strip().lower()
-        if ctype.startswith(MEDIA_CONTENT_PREFIXES) or ctype in MEDIA_CONTENT_TYPES:
+        if ctype not in MANIFEST_CONTENT_TYPES and (
+                ctype.startswith(MEDIA_CONTENT_PREFIXES) or ctype in MEDIA_CONTENT_TYPES):
             raise ProxyRefused(415, f'upstream returned media ({ctype}); this proxy never relays media')
         declared = resp.headers.get('Content-Length')
         if declared and declared.isdigit() and int(declared) > cfg.max_bytes:
