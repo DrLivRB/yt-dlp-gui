@@ -102,7 +102,8 @@ Consequences:
 |---|---|---|
 | Threads | Thread pools for `-N` on HLS/DASH | Pyodide has no threads. HLS/DASH stay sequential in Python, but the page **prefetches the next `-N` fragments concurrently**, so the parallelism is real (verified: 38 and 64 fragments, 10 at a time). |
 | `-N` on single-file https formats | Ignored; 10 MiB chunks one after another | Used: the file is split into `-N` concurrent ranges (verified: format 18 as 10 ranges). The output is **byte-identical** to desktop. The page caps `-N` at 32 and prints the effective value. |
-| Subprocesses | ffmpeg, aria2c, `--exec`, JS runtimes | Only ffmpeg/ffprobe are emulated (ffmpeg.wasm). `--exec`, external downloaders, `--cookies-from-browser`, keyrings and `-U` don't work. |
+| Subprocesses | ffmpeg, aria2c, `--exec`, JS runtimes | Only ffmpeg/ffprobe are emulated (ffmpeg.wasm). `--exec`, external downloaders, `--cookies-from-browser` and keyrings don't work. |
+| Updating (`-U`) | Replaces the binary | `-U` doesn't work. Instead, Settings → *yt-dlp version* loads the **latest release or nightly from PyPI** at start-up, with the matching yt-dlp-ejs; each wheel is checked against PyPI's sha256 (verified with nightly 2026.12.14.235905: byte-identical target output). Alternatively, re-run `scripts/vendor.sh`. The plugin patches a few yt-dlp internals, so a future yt-dlp could need a plugin update; if one fails to load, switch back to *bundled*. |
 | JS challenges | deno/node/bun/quickjs | The browser's own engine runs the same yt-dlp-ejs solver in a throwaway sandbox worker with network APIs stubbed out. Script hashes are still verified. |
 | Files | Your disk | In memory: Pyodide's MEMFS keeps each file as a JS typed array in the worker, regrown with a copy as it grows. Saving builds a Blob from 16 MiB slices. Practical ceiling is roughly 1–2 GB of downloads per tab, depending on the browser's per-tab memory limit. Reloading the tab discards them. Save them with the Save button or auto-save. |
 | Cache | `~/.cache/yt-dlp` persists | In memory only. The player JS is fetched again each session (a few hundred ms). |
@@ -181,6 +182,20 @@ Consequences:
   CORS on their pages too.
 
 ## 9. Security model
+
+> **Review status.** Two independent reviews (Python plugin and JS runtime)
+> plus a docs-vs-code review were each adversarially verified. Their fixes
+> include several with security impact:
+> - YouTube credentials were reaching the proxy;
+> - the JS sandbox could be escaped with `import()`;
+> - decompression wasn't capped;
+> - `X-Forwarded-For` was spoofable;
+> - octet-stream media got through the proxy.
+>
+> A dedicated security audit was attempted but could not be completed by the
+> tooling used, so **get an independent security review before hosting this
+> publicly.**
+
 
 - The bridge runs in the youtube.com origin, so it *could* read anything that
   origin can. It only:

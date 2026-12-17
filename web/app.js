@@ -17,7 +17,7 @@ const CONFIG = {
 
 /* ------------------------------------------------------------ settings */
 const settings = Object.assign({
-  routePages: 'proxy', channel: 'auto', autoSave: true, shareLogin: false, embedBridge: false,
+  routePages: 'proxy', channel: 'auto', autoSave: true, shareLogin: false, embedBridge: false, ytdlpSource: 'bundled',
 }, JSON.parse(localStorage.getItem('ytdlp-web-settings') || '{}'));
 function saveSettings() { localStorage.setItem('ytdlp-web-settings', JSON.stringify(settings)); }
 
@@ -220,7 +220,7 @@ function onWorkerMessage(ev) {
       break;
     case 'ready':
       pill('#st-runtime', `yt-dlp ${m.ytdlp} · Python ${m.python}`, 'ok');
-      term.sys(`[runtime] yt-dlp ${m.ytdlp} on Python ${m.python} (Pyodide ${m.pyodide}) ready in ${(m.ms / 1000).toFixed(1)} s`);
+      term.sys(`[runtime] yt-dlp ${m.ytdlp} (${m.source}) on Python ${m.python} (Pyodide ${m.pyodide}) ready in ${(m.ms / 1000).toFixed(1)} s`);
       $('#run').disabled = false;
       break;
     case 'host':
@@ -395,6 +395,8 @@ async function main() {
 
   $('#route-pages').value = settings.routePages;
   $('#channel-pref').value = settings.channel;
+  $('#ytdlp-source').value = settings.ytdlpSource;
+  $('#ytdlp-source').onchange = (e) => { settings.ytdlpSource = e.target.value; saveSettings(); term.sys('[runtime] reload the page to load that yt-dlp'); };
   $('#auto-save').checked = settings.autoSave;
   $('#share-login').checked = settings.shareLogin;
   $('#embed-bridge').checked = settings.embedBridge;
@@ -439,7 +441,7 @@ async function main() {
   worker = new Worker('worker.js', { type: 'module' });
   worker.onmessage = onWorkerMessage;
   worker.onerror = (e) => { term.sys(`[runtime] worker error: ${e.message}`, 'err'); pill('#st-runtime', 'crashed', 'bad'); };
-  worker.postMessage({ type: 'init', config: { ...CONFIG, mode, pageId } });
+  worker.postMessage({ type: 'init', config: { ...CONFIG, mode, pageId, ytdlpSource: settings.ytdlpSource } });
 
   // Expose a tiny API for automation/tests.
   window.ytdlpWeb = {

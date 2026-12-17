@@ -38,6 +38,8 @@ Then, in the page:
 2. Type a yt-dlp command and press **Run**. Finished files are saved to your
    computer automatically, or with the **Save** buttons.
 
+When YouTube changes break the bundled yt-dlp, users can pick **Settings → yt-dlp version → latest release / nightly from PyPI**. It loads at start-up, sha256-verified, with the matching yt-dlp-ejs, and needs no redeploy.
+
 `scripts/vendor.sh` clones the latest yt-dlp release tag by default:
 - `YTDLP_REF=2026.12.12` pins a version.
 - `YTDLP_SRC=~/src/yt-dlp` uses your own, possibly patched, clone.

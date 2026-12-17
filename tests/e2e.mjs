@@ -24,6 +24,7 @@ const OUT = path.join(ROOT, 'tests', 'output');
 const args = process.argv.slice(2);
 const opt = (name, dflt) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
 const CHANNEL = opt('channel', 'auto');
+const YTDLP_SOURCE = opt('ytdlp', 'bundled'); // bundled | pypi | nightly
 const CMDS = args.flatMap((a, i) => (a === '--cmd' ? [args[i + 1]] : []));
 if (!CMDS.length) CMDS.push('yt-dlp -f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ');
 const PORT = Number(opt('port', 8790));
@@ -58,13 +59,13 @@ async function waitForServer() {
   const browser = await playwright[BROWSER].launch(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {});
   console.log(`browser: ${BROWSER} ${browser.version()}`);
   const ctx = await browser.newContext({ ignoreHTTPSErrors: !!proxy, acceptDownloads: true });
-  await ctx.addInitScript(([ch, embedded]) => {
+  await ctx.addInitScript(([ch, embedded, src]) => {
     if (location.hostname === 'localhost') {
       const s = JSON.parse(localStorage.getItem('ytdlp-web-settings') || '{}');
-      s.channel = ch; s.autoSave = true; s.embedBridge = embedded;
+      s.channel = ch; s.autoSave = true; s.embedBridge = embedded; s.ytdlpSource = src;
       localStorage.setItem('ytdlp-web-settings', JSON.stringify(s));
     }
-  }, [CHANNEL, EMBEDDED]);
+  }, [CHANNEL, EMBEDDED, YTDLP_SOURCE]);
   if (EMBEDDED) {
     // What a userscript manager does: run the bridge inside youtube.com/robots.txt#ytdlp-bridge frames.
     const code = fs.readFileSync(path.join(ROOT, 'web/bridge.js'), 'utf8')

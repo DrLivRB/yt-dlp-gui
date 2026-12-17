@@ -133,10 +133,8 @@ async function boot(config) {
     stderr: (s) => post({ type: 'notify', kind: 'out', payload: { stream: 'stderr', text: s + '\n' } }),
   });
   status('loading yt-dlp…');
-  const [ytdlp, ejs] = await Promise.all([fetchBytes(cfg.ytdlpURL), fetchBytes(cfg.ejsURL)]);
   pyodide.FS.mkdirTree(LIB_DIR);
-  pyodide.unpackArchive(ytdlp, 'zip', { extractDir: LIB_DIR });
-  pyodide.unpackArchive(ejs, 'zip', { extractDir: LIB_DIR });
+  const source = await loadYtdlp();
   pyodide.FS.mkdirTree(`${LIB_DIR}/ytdlp_web`);
   await Promise.all(PY_FILES.map(async (f) => {
     const text = await (await fetch(`${cfg.pyURL}ytdlp_web/${f}`, { cache: 'no-cache' })).text();
@@ -155,13 +153,92 @@ import yt_dlp.version
   runFn = (cfg.mode === 'jspi' && run.callPromising) ? (cmd, ck) => run.callPromising(cmd, ck) : async (cmd, ck) => run(cmd, ck);
   const version = pyodide.runPython('yt_dlp.version.__version__');
   const pyver = pyodide.runPython('import sys; sys.version.split()[0]');
-  post({ type: 'ready', ytdlp: version, python: pyver, pyodide: pyodide.version, ms: Math.round(performance.now() - t0) });
+  post({ type: 'ready', ytdlp: version, python: pyver, pyodide: pyodide.version, source, ms: Math.round(performance.now() - t0) });
 }
 
-async function fetchBytes(url) {
+async function fetchBytes(url, sha256) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
-  return new Uint8Array(await res.arrayBuffer());
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (sha256) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const hex = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+    if (hex !== sha256) throw new Error(`${url}: sha256 mismatch (got ${hex}, PyPI says ${sha256})`);
+  }
+  return bytes;
+}
+
+/* ---- optional: newer yt-dlp straight from PyPI (its JSON API and files allow CORS) ---- */
+const PYPI = 'https://pypi.org/pypi/';
+function versionKey(v) {
+  return v.split(/[.]/).map((p) => (/^\d+$/.test(p) ? Number(p) : p.startsWith('dev') ? -1 : 0));
+}
+function newer(a, b) {
+  const x = versionKey(a), y = versionKey(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d) return d > 0;
+  }
+  return false;
+}
+async function pypiWheel(project, version) {
+  const res = await fetch(`${PYPI}${project}/${version ? version + '/' : ''}json`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`PyPI ${project}: HTTP ${res.status}`);
+  const meta = await res.json();
+  return { meta, files: version ? meta.urls : null };
+}
+async function resolveYtdlpFromPyPI(channel) {
+  const { meta } = await pypiWheel('yt-dlp');
+  let version = meta.info.version;
+  if (channel === 'nightly') {
+    for (const v of Object.keys(meta.releases)) {
+      if (meta.releases[v].some((f) => f.packagetype === 'bdist_wheel' && !f.yanked) && newer(v, version)) version = v;
+    }
+  }
+  const whl = meta.releases[version].find((f) => f.packagetype === 'bdist_wheel');
+  if (!whl) throw new Error(`no wheel for yt-dlp ${version}`);
+  return { version, url: whl.url, sha256: whl.digests.sha256 };
+}
+async function resolveEjsFromPyPI(version) {
+  const { files } = await pypiWheel('yt-dlp-ejs', version);
+  const whl = files.find((f) => f.packagetype === 'bdist_wheel');
+  if (!whl) throw new Error(`no wheel for yt-dlp-ejs ${version}`);
+  return { version, url: whl.url, sha256: whl.digests.sha256 };
+}
+
+async function loadYtdlp() {
+  if (cfg.ytdlpSource === 'pypi' || cfg.ytdlpSource === 'nightly') {
+    try {
+      status(`fetching yt-dlp (${cfg.ytdlpSource}) from PyPI…`);
+      const y = await resolveYtdlpFromPyPI(cfg.ytdlpSource);
+      pyodide.unpackArchive(await fetchBytes(y.url, y.sha256), 'zip', { extractDir: LIB_DIR });
+      // yt-dlp pins the challenge-solver version it accepts; fetch exactly that one.
+      const info = pyodide.FS.readFile(`${LIB_DIR}/yt_dlp/extractor/youtube/jsc/_builtin/vendor/_info.py`, { encoding: 'utf8' });
+      const ejsVersion = (info.match(/VERSION\s*=\s*['"]([^'"]+)['"]/) || [])[1];
+      if (!ejsVersion) throw new Error('cannot tell which yt-dlp-ejs this yt-dlp needs');
+      const e = await resolveEjsFromPyPI(ejsVersion);
+      pyodide.unpackArchive(await fetchBytes(e.url, e.sha256), 'zip', { extractDir: LIB_DIR });
+      return `PyPI ${cfg.ytdlpSource === 'nightly' ? 'nightly' : 'release'} ${y.version}, verified sha256`;
+    } catch (err) {
+      post({ type: 'notify', kind: 'out', payload: { stream: 'stderr', text: `[runtime] could not load yt-dlp from PyPI (${err.message}); using the bundled copy\n` } });
+      for (const d of ['yt_dlp', 'yt_dlp_ejs']) { try { rmTree(`${LIB_DIR}/${d}`); } catch { /* not there */ } }
+    }
+  }
+  const [ytdlp, ejs] = await Promise.all([fetchBytes(cfg.ytdlpURL), fetchBytes(cfg.ejsURL)]);
+  pyodide.unpackArchive(ytdlp, 'zip', { extractDir: LIB_DIR });
+  pyodide.unpackArchive(ejs, 'zip', { extractDir: LIB_DIR });
+  return 'bundled';
+}
+
+function rmTree(path) {
+  const FS = pyodide.FS;
+  if (!FS.analyzePath(path).exists) return;
+  if (FS.isDir(FS.stat(path).mode)) {
+    for (const n of FS.readdir(path)) if (n !== '.' && n !== '..') rmTree(`${path}/${n}`);
+    FS.rmdir(path);
+  } else {
+    FS.unlink(path);
+  }
 }
 
 function listFiles(dir = DOWNLOADS, out = []) {
