@@ -27,40 +27,85 @@ from . import host
 from .rh import remember_size, size_hint
 
 DEFAULT_CHUNK = 10 * 1024 * 1024
+MAX_RETRIES = 20
+
+
+class _FallBack(Exception):
+    """Abandon the parallel path and let stock HttpFD do the download."""
 
 
 class BrowserHttpFD(HttpFD):
     def real_download(self, filename, info_dict):
-        concurrency = max(1, int(self.params.get('concurrent_fragment_downloads') or 1))
-        if self.params.get('test') or info_dict.get('request_data') or info_dict.get('impersonate'):
-            return super().real_download(filename, info_dict)
+        if (self.params.get('test') or info_dict.get('request_data') or info_dict.get('impersonate')
+                or self.params.get('ratelimit') or self.params.get('throttledratelimit')):
+            # yt-dlp's own HttpFD implements these (rate limiting paces its reads).
+            return self._stock(filename, info_dict)
 
         headers = dict(info_dict.get('http_headers') or {})
         headers['Accept-Encoding'] = 'identity'
         if headers.get('Range'):  # a caller-specified range: keep yt-dlp's logic
-            return super().real_download(filename, info_dict)
+            return self._stock(filename, info_dict)
 
         url = info_dict['url']
-        total = info_dict.get('filesize') or size_hint(url) or self._probe_size(url, headers)
+        # Exact sizes first (URL clen / a size learnt from Content-Range / a probe);
+        # the extractor's filesize is only a plan and may be approximate.
+        exact = size_hint(url) or self._probe_size(url, headers)
+        total = exact or info_dict.get('filesize')
         if not total:
-            self.to_screen('[download] Size unknown; using a single sequential stream')
-            return super().real_download(filename, info_dict)
-        remember_size(url, total)
+            self.to_screen('[download] Size unknown; using a single unchunked stream')
+            return self._stock(filename, info_dict, unchunked=True)
+        if exact:
+            remember_size(url, exact)
 
-        chunk = (self.params.get('http_chunk_size')
-                 or (info_dict.get('downloader_options') or {}).get('http_chunk_size')
-                 or DEFAULT_CHUNK)
-        if concurrency == 1 and not (info_dict.get('downloader_options') or {}).get('http_chunk_size'):
+        # Same checks and messages as HttpFD (yt-dlp only enforces these in the downloader).
+        min_size, max_size = self.params.get('min_filesize'), self.params.get('max_filesize')
+        if min_size is not None and total < min_size:
+            self.to_screen(f'\r[download] File is smaller than min-filesize ({total} bytes < {min_size} bytes). Aborting.')
+            return False
+        if max_size is not None and total > max_size:
+            self.to_screen(f'\r[download] File is larger than max-filesize ({total} bytes > {max_size} bytes). Aborting.')
+            return False
+
+        try:
+            return self._parallel(filename, info_dict, url, headers, total, bool(exact))
+        except _FallBack as e:
+            self.to_screen(f'[download] {e}; falling back to a single unchunked stream')
+            tmp = self.temp_name(filename)
+            if tmp != '-' and os.path.isfile(tmp):
+                os.remove(tmp)
+            return self._stock(filename, info_dict, unchunked=True)
+
+    def _stock(self, filename, info_dict, unchunked=False):
+        if not unchunked:
+            return super().real_download(filename, info_dict)
+        info = dict(info_dict, downloader_options={**(info_dict.get('downloader_options') or {}), 'http_chunk_size': 0})
+        saved = self.params.get('http_chunk_size')
+        self.params['http_chunk_size'] = 0
+        try:
+            return super().real_download(filename, info)
+        finally:
+            self.params['http_chunk_size'] = saved
+
+    def _parallel(self, filename, info_dict, url, headers, total, exact):
+        concurrency = max(1, int(self.params.get('concurrent_fragment_downloads') or 1))
+        site_chunk = (info_dict.get('downloader_options') or {}).get('http_chunk_size')
+        user_chunk = self.params.get('http_chunk_size')
+        chunk = user_chunk or site_chunk or DEFAULT_CHUNK
+        if concurrency == 1 and not (user_chunk or site_chunk):
             chunk = max(chunk, total)  # plain single request, like desktop yt-dlp without -N
-        elif concurrency > 1:
+        elif concurrency > 1 and not user_chunk:
             # Use every connection -N allows, even for files smaller than N chunks
             # (never below 1 MiB per range, never above the site's chunk size).
             chunk = min(chunk, max(1 << 20, -(-total // concurrency)))
 
+        retries = self.params.get('retries')
+        retries = MAX_RETRIES if retries in (None, float('inf')) else min(int(retries), MAX_RETRIES)
+
         tmpfilename = self.temp_name(filename)
-        start = 0
-        mode = 'wb'
-        if self.params.get('continuedl', True) and tmpfilename != '-' and os.path.isfile(tmpfilename):
+        if tmpfilename == '-':
+            raise DownloadError('writing to stdout is not possible in the browser')
+        start, mode = 0, 'wb'
+        if self.params.get('continuedl', True) and os.path.isfile(tmpfilename):
             start = os.path.getsize(tmpfilename)
             if 0 < start < total:
                 self.report_resuming_byte(start)
@@ -72,39 +117,44 @@ class BrowserHttpFD(HttpFD):
         try:
             meta, _ = host.call('dl_open', {
                 'url': url, 'headers': list(headers.items()), 'start': start, 'total': total,
-                'chunk': int(chunk), 'concurrency': concurrency,
-                'retries': self.params.get('retries') if isinstance(self.params.get('retries'), int) else 10,
+                'chunk': int(chunk), 'concurrency': concurrency, 'retries': retries,
+                # With only an advisory size, let the last range run to the real end.
+                'open_end': not exact,
             })
         except host.HostError as e:
             raise DownloadError(f'unable to start download: {e}') from e
         job = meta['job']
         if concurrency > 1:
-            self.to_screen(f'[download] Fetching {total} bytes as {meta.get("ranges", "?")} ranges, '
+            self.to_screen(f'[download] Fetching {"" if exact else "~"}{total} bytes as {meta.get("ranges", "?")} ranges, '
                            f'{concurrency} at a time (via {meta.get("route", "browser")})')
 
         stream, tmpfilename = self.sanitize_open(tmpfilename, mode)
         self.report_destination(filename)
         downloaded = start
         try:
-            while downloaded < total:
+            while True:
                 try:
                     meta, data = host.call('dl_read', {'job': job, 'max': 4 << 20})
                 except host.HostError as e:
+                    if e.kind == 'no-range' and downloaded == start and start == 0:
+                        raise _FallBack('the server ignores byte ranges')
+                    if e.kind == 'size-mismatch' and not exact:
+                        raise _FallBack(f'the real size differs from the expected {total} bytes')
                     raise DownloadError(f'download failed at byte {downloaded}: {e}') from e
-                if not data and meta.get('eof'):
+                if data:
+                    stream.write(data)
+                    downloaded += len(data)
+                if meta.get('eof'):
                     break
-                stream.write(data)
-                downloaded += len(data)
                 now = time.time()
-                speed = self.calc_speed(started, now, downloaded - start)
                 self._hook_progress({
                     'status': 'downloading',
                     'downloaded_bytes': downloaded,
-                    'total_bytes': total,
+                    'total_bytes': max(total, downloaded),
                     'tmpfilename': tmpfilename,
                     'filename': filename,
                     'eta': self.calc_eta(started, now, total - start, downloaded - start),
-                    'speed': speed,
+                    'speed': self.calc_speed(started, now, downloaded - start),
                     'elapsed': now - started,
                     'ctx_id': info_dict.get('ctx_id'),
                 }, info_dict)
@@ -115,8 +165,12 @@ class BrowserHttpFD(HttpFD):
             except host.HostError:
                 pass
 
-        if downloaded != total:
+        if exact and downloaded != total:
             raise ContentTooShortError(downloaded, total)
+        if not exact and downloaded < total:
+            # The advisory size was too big but the server said EOF: accept the real size,
+            # exactly like stock HttpFD would (it never sees info_dict['filesize']).
+            self.write_debug(f'expected ~{total} bytes, server ended at {downloaded}')
         self.try_rename(tmpfilename, filename)
         self._hook_progress({
             'downloaded_bytes': downloaded,
@@ -130,12 +184,10 @@ class BrowserHttpFD(HttpFD):
 
     def _probe_size(self, url, headers):
         """HEAD, then a 1-byte range, to learn the size (Content-Length is CORS-visible)."""
+        from yt_dlp.networking import Request
         for req_headers, method in ((headers, 'HEAD'), ({**headers, 'Range': 'bytes=0-0'}, 'GET')):
             try:
-                req = HEADRequest(url, headers=req_headers) if method == 'HEAD' else None
-                if req is None:
-                    from yt_dlp.networking import Request
-                    req = Request(url, headers=req_headers)
+                req = HEADRequest(url, headers=req_headers) if method == 'HEAD' else Request(url, headers=req_headers)
                 with self.ydl.urlopen(req) as res:
                     cr = res.headers.get('Content-Range')
                     if cr:
@@ -156,9 +208,14 @@ _orig_dl_and_append = fragment_mod.FragmentFD.download_and_append_fragments
 
 def _download_and_append_fragments(self, ctx, fragments, info_dict, **kwargs):
     """Sequential in Python, parallel in the page via a prefetch window."""
+    from yt_dlp.networking import Request
+
     n = max(1, int(self.params.get('concurrent_fragment_downloads') or 1))
     kwargs.pop('tpe', None)
-    if n > 1 and isinstance(fragments, (list, tuple)) and len(fragments) > 1:
+    live = info_dict.get('is_live') or ctx.get('live') or info_dict.get('protocol') == 'http_dash_segments_generator'
+    if n > 1 and not isinstance(fragments, (list, tuple)) and not live:
+        fragments = list(fragments)  # DASH passes a generator; a finished VOD list is finite
+    if n > 1 and isinstance(fragments, (list, tuple)) and len(fragments) > 1 and not info_dict.get('request_data'):
         items = []
         base_headers = dict(info_dict.get('http_headers') or {})
         for frag in fragments:
@@ -166,19 +223,23 @@ def _download_and_append_fragments(self, ctx, fragments, info_dict, **kwargs):
             br = frag.get('byte_range')
             if br:
                 h['Range'] = 'bytes=%d-%d' % (br['start'], br['end'] - 1)
-            items.append({'url': frag['url'], 'headers': list(h.items())})
-        if not info_dict.get('request_data'):
-            try:
-                host.call('prefetch', {'items': items, 'concurrency': n})
-                self.to_screen(f'[download] Prefetching {len(items)} fragments, {n} at a time')
-            except host.HostError as e:
-                self.report_warning(f'fragment prefetch unavailable: {e}')
+            # Same normalisation yt-dlp's Request applies, so the page's cache keys match.
+            items.append({'url': Request(frag['url']).url, 'headers': list(h.items())})
+        try:
+            host.call('prefetch', {'items': items, 'concurrency': n})
+            self.to_screen(f'[download] Prefetching {len(items)} fragments, {n} at a time')
+        except host.HostError as e:
+            self.report_warning(f'fragment prefetch unavailable: {e}')
     saved = self.params.get('concurrent_fragment_downloads')
     self.params['concurrent_fragment_downloads'] = 1  # no threads in Pyodide
     try:
         return _orig_dl_and_append(self, ctx, fragments, info_dict, **kwargs)
     finally:
         self.params['concurrent_fragment_downloads'] = saved
+        try:
+            host.call('prefetch', {'items': [], 'concurrency': 1})  # drop leftovers
+        except host.HostError:
+            pass
 
 
 def _download_and_append_fragments_multiple(self, *args, **kwargs):

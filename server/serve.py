@@ -204,8 +204,14 @@ def proxy_fetch(envelope: dict, cfg) -> tuple[int, str, list, bytes]:
         body = base64.b64decode(envelope['body_b64'])
 
     headers = {}
+    host = (urllib.parse.urlsplit(url).hostname or '').lower()
+    # Defence in depth: account credentials for Google/YouTube never transit this server.
+    credential_host = _host_matches(host, ('youtube.com', 'google.com', 'googleapis.com', 'youtu.be', 'youtube-nocookie.com'))
     for k, v in envelope.get('headers') or []:
-        if k.lower() in HOP_BY_HOP or k.lower().startswith(('sec-', 'proxy-')):
+        lk = k.lower()
+        if lk in HOP_BY_HOP or lk.startswith(('sec-', 'proxy-')):
+            continue
+        if credential_host and lk in ('cookie', 'authorization', 'x-goog-authuser'):
             continue
         headers[k] = v
     # We decode compressed bodies here so the browser side receives plain bytes.

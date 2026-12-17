@@ -18,6 +18,7 @@ from __future__ import annotations
 import errno
 import os
 import posixpath
+import re
 import subprocess
 
 from . import host
@@ -41,6 +42,32 @@ def _strip_file_prefix(arg):
     return arg[5:] if arg.startswith('file:') else arg
 
 
+def _is_concat_input(args, i):
+    """True if the -i at index i is preceded (since the previous -i) by `-f concat`."""
+    j = i - 1
+    while j >= 0 and args[j] != '-i':
+        if args[j] == 'concat' and j > 0 and args[j - 1] == '-f':
+            return True
+        j -= 1
+    return False
+
+
+def _ffmpeg_unquote(token):
+    """Undo ffmpeg-utils quoting: '...' quoted runs and backslash escapes."""
+    out, i, quoted = [], 0, False
+    while i < len(token):
+        c = token[i]
+        if c == "'":
+            quoted = not quoted
+        elif c == '\\' and not quoted and i + 1 < len(token):
+            i += 1
+            out.append(token[i])
+        else:
+            out.append(c)
+        i += 1
+    return ''.join(out)
+
+
 class FFmpegWasmPopen:
     """Just enough of yt_dlp.utils.Popen for FFmpegPostProcessor and exe probing."""
 
@@ -56,6 +83,7 @@ class FFmpegWasmPopen:
         self.merge_stderr = stderr == subprocess.STDOUT
         self.returncode = None
         self.pid = 0
+        self._cleanup = []
 
     def __enter__(self):
         return self
@@ -92,7 +120,10 @@ class FFmpegWasmPopen:
 
         for i, a in enumerate(args[:-1]):
             if a in ('-i', '-attach') and i + 1 < len(args):
-                as_input(i + 1)
+                if a == '-i' and _is_concat_input(args, i):
+                    self._map_concat(args, i + 1, inputs)
+                else:
+                    as_input(i + 1)
         if args and not args[-1].startswith('-'):
             target = _strip_file_prefix(args[-1])
             if target != '-' and not target.startswith('pipe:'):
@@ -101,6 +132,40 @@ class FFmpegWasmPopen:
                 outputs.append({'path': path, 'name': name})
                 args[-1] = 'file:' + name
         return args, inputs, outputs
+
+    def _map_concat(self, args, idx, inputs):
+        """The concat demuxer reads file names *inside* its spec: map those too.
+
+        yt-dlp writes `file 'file:<path>'` lines (plus inpoint/outpoint/duration)
+        for --sponsorblock-remove, --remove-chapters and playlist concatenation.
+        A rewritten copy of the spec, naming the files' ffmpeg.wasm paths, is
+        what ffmpeg.wasm receives.
+        """
+        spec_path = os.path.abspath(_strip_file_prefix(args[idx]))
+        if not os.path.exists(spec_path):
+            return
+        with open(spec_path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        out_lines = []
+        for line in lines:
+            m = re.match(r'^\s*file\s+(.+?)\s*$', line)
+            if not m:
+                out_lines.append(line)
+                continue
+            ref = _strip_file_prefix(_ffmpeg_unquote(m.group(1)))
+            path = ref if os.path.isabs(ref) else (
+                os.path.join(os.path.dirname(spec_path), ref)
+                if os.path.exists(os.path.join(os.path.dirname(spec_path), ref)) else os.path.abspath(ref))
+            name = f'/work/in{len(inputs)}{posixpath.splitext(path)[1]}'
+            inputs.append({'path': path, 'name': name})
+            out_lines.append(f"file 'file:{name}'")
+        mapped = spec_path + '.wasm.concat'
+        with open(mapped, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(out_lines) + '\n')
+        self._cleanup.append(mapped)
+        name = f'/work/in{len(inputs)}.concat'
+        inputs.append({'path': mapped, 'name': name})
+        args[idx] = 'file:' + name
 
     def communicate_or_kill(self, input=None, timeout=None):
         info = _info()
@@ -114,6 +179,12 @@ class FFmpegWasmPopen:
         except host.HostError as e:
             self.returncode = 1
             return self._result('', f'ffmpeg.wasm failed: {e}\n')
+        finally:
+            for path in self._cleanup:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
         self.returncode = int(meta.get('code', 1))
         return self._result(meta.get('stdout', ''), meta.get('stderr', ''))
 

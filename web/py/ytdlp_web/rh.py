@@ -183,7 +183,9 @@ class BrowserRH(RequestHandler):
         # browser hides Set-Cookie from scripts on direct/bridge requests).
         if cookiejar is not None and res_headers.get_all('Set-Cookie'):
             try:
-                cookiejar.extract_cookies(_CookieResponse(res_headers), url_req)
+                # After redirects the cookies belong to the final URL, not the first one.
+                origin_req = url_req if final_url == request.url else urllib.request.Request(final_url, method=request.method)
+                cookiejar.extract_cookies(_CookieResponse(res_headers), origin_req)
             except Exception as e:  # never fail a request over a cookie
                 self._logger.debug(f'browser RH: ignoring bad cookie: {e}')
 
@@ -227,6 +229,10 @@ class BrowserRH(RequestHandler):
         if start is None or not (length or '').isdigit():
             return
         last = start + int(length) - 1
+        if not total and end is not None and last < end:
+            # Fewer bytes than asked for: the server has reached the end of the file.
+            total = last + 1
+            remember_size(request.url, total)
         res_headers['Content-Range'] = f'bytes {start}-{last}/{total if total else "*"}'
 
     def _send_data_url(self, request):

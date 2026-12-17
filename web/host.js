@@ -110,8 +110,11 @@ export class Host {
   async requestNoCache(req) {
     const url = req.url;
     let res;
+    // Never let YouTube/Google credentials leave the browser through the server:
+    // with "use my login", yt-dlp's jar holds the account's SAPISID cookies.
+    const anonymous = (r) => ({ ...r, headers: (r.headers || []).filter(([k]) => !/^(cookie|authorization|x-goog-authuser|x-goog-pageid)$/i.test(k)) });
     if (this.proxyEnabled && UA_DEPENDENT_PAGES.some((re) => re.test(url)) && headerValue(req.headers, 'user-agent')) {
-      res = await proxyFetch(req, this.proxyURL);
+      res = await proxyFetch(anonymous(req), this.proxyURL);
     } else if (needsBridge(url)) {
       if (this.bridge.connected) {
         res = (GOOGLEVIDEO_PLAYBACK.test(url) && (req.method || 'GET') === 'GET')
@@ -121,7 +124,7 @@ export class Host {
         this.warnOnce('yt-proxy', 'YouTube bridge not connected: YouTube pages/API go through the server proxy. ' +
           'Listing formats works, but the stream URLs will be locked to the server\'s IP and cannot be downloaded. ' +
           'Connect the bridge to download.');
-        res = await proxyFetch(req, this.proxyURL);
+        res = await proxyFetch(anonymous(req), this.proxyURL);
       } else {
         throw new NetError('This needs the YouTube bridge: click "Open YouTube bridge tab" and run the bookmarklet there.', 'needs-bridge');
       }
@@ -178,7 +181,8 @@ export class Host {
     const first = res.body.take(FIRST_CHUNK);
     const complete = res.body.done && !res.body.items.length && !res.body.error ? first.byteLength : null;
     let stream = null;
-    if (!(res.body.done && !res.body.items.length)) {
+    // Keep the stream if more data is coming *or* an error is still to be reported.
+    if (!(res.body.done && !res.body.items.length && !res.body.error)) {
       if (this.streams.size >= MAX_STREAMS) {
         // yt-dlp forgot to close something; drop the oldest.
         const [oldest] = this.streams.keys();
@@ -200,7 +204,8 @@ export class Host {
     await res.body.ready();
     const chunk = res.body.take(meta.max || (1 << 20));
     if (!chunk.byteLength && res.body.error) { this.streams.delete(meta.stream); throw res.body.error; }
-    const eof = res.body.done && !res.body.items.length;
+    // A failed body is never a clean EOF: the error is raised on the next read.
+    const eof = res.body.done && !res.body.items.length && !res.body.error;
     if (eof) this.streams.delete(meta.stream);
     this.stats.bytes += chunk.byteLength;
     return { meta: { eof }, data: chunk };
@@ -237,7 +242,7 @@ export class Host {
 
   /* ---------------- fragment prefetch (HLS/DASH -N) ---------------- */
   op_prefetch(meta) {
-    this.prefetch.start(meta.items || [], meta.concurrency || 1);
+    this.prefetch.start(meta.items || [], meta.concurrency || 1); // empty list = drop leftovers
     return { meta: {} };
   }
 
@@ -292,6 +297,7 @@ class RangeJob {
     const chunk = Math.max(64 * 1024, meta.chunk || (10 << 20));
     this.ranges = [];
     for (let s = meta.start || 0; s < this.total; s += chunk) this.ranges.push([s, Math.min(s + chunk, this.total) - 1]);
+    this.openEnd = !!meta.open_end; // size only advisory: last range runs to the real end
     this.slots = new Map();
     this.next = 0;
     this.head = 0;
@@ -312,40 +318,55 @@ class RangeJob {
     this.slots.set(idx, slot);
     this.active++;
     let [start, end] = this.ranges[idx];
+    const openEnd = this.openEnd && idx === this.ranges.length - 1;
     let attempt = 0;
     try {
       while (!this.closed) {
         try {
           const res = await this.host.request({
             method: 'GET', url: this.url, timeout: 120,
-            headers: [...this.headers, ['Range', `bytes=${start}-${end}`]],
+            headers: [...this.headers, ['Range', openEnd ? `bytes=${start}-` : `bytes=${start}-${end}`]],
           });
+          if (this.closed) { res.abort(); return; }
           slot.res = res;
-          const whole = start === 0 && end === this.total - 1;
+          const whole = start === 0 && (openEnd || end === this.total - 1);
+          if (res.status === 416) {
+            res.abort();
+            throw new NetError(`range ${start}- is past the end of the file`, 'size-mismatch');
+          }
+          if (res.status === 200 && !whole) {
+            res.abort();
+            throw new NetError('the server ignores byte ranges (HTTP 200 for a range request)', 'no-range');
+          }
           if (!(res.status === 206 || (res.status === 200 && whole))) {
             res.abort();
-            throw new NetError(`HTTP ${res.status} for bytes ${start}-${end}`, res.status === 403 ? 'forbidden' : 'http');
+            throw new NetError(`HTTP ${res.status} for bytes ${start}-${openEnd ? '' : end}`, res.status === 403 ? 'forbidden' : 'http');
+          }
+          const cl = Number(headerValue(res.headers, 'content-length'));
+          if (!openEnd && cl && cl < end - start + 1) {
+            res.abort();
+            throw new NetError(`server has fewer bytes than expected (${cl} < ${end - start + 1})`, 'size-mismatch');
           }
           for (;;) {
             await res.body.ready();
             const piece = res.body.take(1 << 30);
             if (piece.byteLength) {
-              const allowed = end - start + 1;
+              const allowed = openEnd ? Infinity : end - start + 1;
               const use = piece.byteLength > allowed ? piece.subarray(0, allowed) : piece;
               slot.queue.push(use);
               start += use.byteLength;
-              if (start > end) { res.abort(); break; }
+              if (!openEnd && start > end) { res.abort(); break; }
               continue;
             }
             if (res.body.error) throw res.body.error;
             if (res.body.done) break;
           }
-          if (start <= end) throw new NetError(`connection closed early (${end - start + 1} bytes missing)`);
+          if (!openEnd && start <= end) throw new NetError(`connection closed early (${end - start + 1} bytes missing)`);
           slot.queue.end();
           return;
         } catch (e) {
           if (this.closed) return;
-          if (++attempt > this.retries || e.kind === 'needs-bridge' || e.kind === 'forbidden') {
+          if (++attempt > this.retries || ['needs-bridge', 'forbidden', 'no-range', 'size-mismatch'].includes(e.kind)) {
             slot.queue.fail(e);
             return;
           }

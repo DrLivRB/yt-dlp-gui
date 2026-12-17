@@ -34,6 +34,8 @@ class UIStream(io.TextIOBase):
         return True
 
     def write(self, s):
+        if not isinstance(s, str):
+            raise TypeError(f'{self.name} accepts text only (got {type(s).__name__})')
         if not s:
             return 0
         self._buf.append(s)
@@ -66,16 +68,35 @@ def _parse_argv(command):
     return argv
 
 
+def _writes_to_stdout(argv):
+    for i, a in enumerate(argv):
+        if a in ('-o', '--output') and i + 1 < len(argv) and argv[i + 1] == '-':
+            return True
+        if a in ('-o-', '--output=-'):
+            return True
+    return False
+
+
 def run(command, cookie_file=None) -> int:
     """Run one yt-dlp invocation. Returns the exit code."""
     import yt_dlp
 
-    argv = _parse_argv(command)
+    out, err = UIStream('stdout'), UIStream('stderr')
+    try:
+        argv = _parse_argv(command)
+    except ValueError as e:  # e.g. an unbalanced quote
+        err.write(f'yt-dlp: error: cannot parse command line: {e}\n')
+        err.flush()
+        return 2
+    if _writes_to_stdout(argv):
+        err.write('yt-dlp: error: "-o -" (writing to stdout) is not possible in the browser; '
+                  'files are saved from the Files list instead\n')
+        err.flush()
+        return 2
     if cookie_file:
         argv = ['--cookies', cookie_file, *argv]
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     os.chdir(DOWNLOAD_DIR)
-    out, err = UIStream('stdout'), UIStream('stderr')
     old = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = out, err
     code = 0
@@ -93,7 +114,10 @@ def run(command, cookie_file=None) -> int:
         err.write(''.join(traceback.format_exception(e)))
         code = 1
     finally:
-        out.flush()
-        err.flush()
         sys.stdout, sys.stderr = old
+        for stream in (out, err):
+            try:
+                stream.flush()
+            except Exception:
+                pass
     return code

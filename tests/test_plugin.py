@@ -160,6 +160,21 @@ class RequestHandlerTests(unittest.TestCase):
         self.assertEqual(seen['headers'].get('Cookie'), 'a=1')
         self.assertIn('b', {c.name for c in ydl.cookiejar})
 
+    def test_short_206_reveals_total(self):
+        # PY-1: fewer bytes than requested means EOF: total = last + 1, never '/*' then.
+        FAKE.on('http', lambda m, d: ({'status': 206, 'url': m['url'], 'headers': [['Content-Length', '4']], 'stream': None}, b'wxyz'))
+        from yt_dlp.networking import Request
+        with make_ydl().urlopen(Request('https://cdn.example.com/short.bin', headers={'Range': 'bytes=10-1033'})) as res:
+            self.assertEqual(res.headers['Content-Range'], 'bytes 10-13/14')
+
+    def test_cookies_extracted_against_final_url(self):
+        # PY-7
+        FAKE.on('http', lambda m, d: ({'status': 200, 'url': 'https://player.cdn-host.example/embed/1',
+                                       'headers': [['Set-Cookie', 'consent=yes; Domain=.cdn-host.example; Path=/']], 'stream': None}, b''))
+        ydl = make_ydl()
+        ydl.urlopen('https://site.example/v/1').read()
+        self.assertIn(('.cdn-host.example', 'consent'), {(c.domain, c.name) for c in ydl.cookiejar})
+
     def test_data_url(self):
         with make_ydl().urlopen('data:text/plain;base64,aGk=') as res:
             self.assertEqual(res.read(), b'hi')
@@ -240,22 +255,100 @@ class DownloaderTests(unittest.TestCase):
         with open(out, 'rb') as f:
             self.assertEqual(f.read(), payload)
 
-    def test_short_download_raises(self):
+    def test_short_download_raises_for_exact_size(self):
         payload = b'y' * 50
         self._fake_job(payload, {})
         ydl = make_ydl()
         dl = fd.BrowserHttpFD(ydl, ydl.params)
         from yt_dlp.utils import ContentTooShortError
-        with self.assertRaises(ContentTooShortError):
-            dl.real_download(os.path.join(self.tmp, 's.mp4'), {'url': 'https://e.com/f', 'filesize': 80, 'http_headers': {}})
+        with self.assertRaises(ContentTooShortError):  # clen= makes the size exact
+            dl.real_download(os.path.join(self.tmp, 's.mp4'), {'url': 'https://x.googlevideo.com/v?clen=80', 'http_headers': {}})
+
+    def test_advisory_filesize_accepts_real_end(self):
+        # PY-2: info_dict['filesize'] is only a plan; the last range is open-ended.
+        payload = b'z' * 50
+        opened = {}
+        self._fake_job(payload, opened)
+        FAKE.on('http', lambda m, d: {'error': 'no HEAD', 'kind': 'transport'})  # probes fail
+        ydl = make_ydl()
+        dl = fd.BrowserHttpFD(ydl, ydl.params)
+        out = os.path.join(self.tmp, 'adv.mp4')
+        self.assertTrue(dl.real_download(out, {'url': 'https://e.com/f', 'filesize': 80, 'http_headers': {}}))
+        self.assertTrue(opened['open_end'])
+        self.assertEqual(os.path.getsize(out), 50)
+
+    def test_max_filesize_enforced(self):
+        # PY-4
+        self._fake_job(b'q' * 100, {})
+        ydl = make_ydl(max_filesize=10)
+        dl = fd.BrowserHttpFD(ydl, ydl.params)
+        out = os.path.join(self.tmp, 'big.mp4')
+        self.assertFalse(dl.real_download(out, {'url': 'https://x.googlevideo.com/v?clen=100', 'http_headers': {}}))
+        self.assertFalse(os.path.exists(out))
+        self.assertNotIn('dl_open', [c[0] for c in FAKE.calls])
+
+    def test_no_range_server_falls_back_to_stock(self):
+        # PY-9: the page reports 'no-range'; BrowserHttpFD retries unchunked via HttpFD.
+        FAKE.on('dl_open', lambda m, d: {'job': 1, 'ranges': 2})
+        FAKE.on('dl_read', lambda m, d: {'error': 'the server ignores byte ranges', 'kind': 'no-range'})
+        FAKE.on('dl_close', lambda m, d: {})
+        seen = []
+
+        def http(m, d):
+            seen.append(dict(m['headers']))
+            return ({'status': 200, 'url': m['url'], 'headers': [['Content-Length', '6']], 'stream': None}, b'abcdef')
+        FAKE.on('http', http)
+        ydl = make_ydl(concurrent_fragment_downloads=4)
+        dl = fd.BrowserHttpFD(ydl, ydl.params)
+        out = os.path.join(self.tmp, 'nr.bin')
+        self.assertTrue(dl.real_download(out, {'url': 'https://e.com/nr?clen=6', 'http_headers': {}}))
+        with open(out, 'rb') as f:
+            self.assertEqual(f.read(), b'abcdef')
+        self.assertNotIn('Range', seen[-1])
+
+    def test_chunk_size_and_retries_options(self):
+        # PY-12: --http-chunk-size honoured with -N 1; infinite retries capped.
+        opened = {}
+        self._fake_job(b'c' * 100, opened)
+        ydl = make_ydl(http_chunk_size=10, retries=float('inf'))
+        dl = fd.BrowserHttpFD(ydl, ydl.params)
+        self.assertTrue(dl.real_download(os.path.join(self.tmp, 'c.bin'), {'url': 'https://x.googlevideo.com/v?clen=100', 'http_headers': {}}))
+        self.assertEqual(opened['chunk'], 10)
+        self.assertEqual(opened['retries'], fd.MAX_RETRIES)
+
+    def test_ratelimit_uses_stock_httpfd(self):
+        self._fake_job(b'r' * 10, {})
+        FAKE.on('http', lambda m, d: ({'status': 200, 'url': m['url'], 'headers': [['Content-Length', '10']], 'stream': None}, b'r' * 10))
+        FAKE.on('sleep', lambda m, d: {})
+        ydl = make_ydl(ratelimit=1000)
+        dl = fd.BrowserHttpFD(ydl, ydl.params)
+        self.assertTrue(dl.real_download(os.path.join(self.tmp, 'rl.bin'), {'url': 'https://e.com/rl?clen=10', 'http_headers': {}}))
+        self.assertNotIn('dl_open', [c[0] for c in FAKE.calls])
 
     def test_downloader_is_selected_for_https(self):
         from yt_dlp.downloader import get_suitable_downloader
         self.assertIs(get_suitable_downloader({'url': 'https://e.com/a.mp4', 'protocol': 'https'}, {}), fd.BrowserHttpFD)
 
+    def test_dash_generator_is_prefetched_with_normalized_urls(self):
+        # PY-3 / PY-11: DASH passes a generator; URLs must match yt-dlp's normalised request URLs.
+        calls = []
+        FAKE.on('prefetch', lambda m, d: calls.append(m) or {})
+        ydl = make_ydl(concurrent_fragment_downloads=3)
+        from yt_dlp.downloader.fragment import FragmentFD
+        orig = fd._orig_dl_and_append
+        fd._orig_dl_and_append = lambda self, ctx, fragments, info_dict, **kw: list(fragments) and True
+        try:
+            gen = ({'url': f'https://e.com/seg {i}|x.m4s', 'frag_index': i + 1} for i in range(4))
+            FragmentFD(ydl, ydl.params).download_and_append_fragments({}, gen, {'http_headers': {}})
+        finally:
+            fd._orig_dl_and_append = orig
+        self.assertEqual(calls[0]['concurrency'], 3)
+        self.assertEqual(calls[0]['items'][0]['url'], 'https://e.com/seg%200%7Cx.m4s')
+        self.assertEqual(calls[-1]['items'], [])  # leftovers dropped afterwards
+
     def test_fragment_prefetch_and_no_threads(self):
-        prefetched = {}
-        FAKE.on('prefetch', lambda m, d: prefetched.update(m) or {})
+        calls = []
+        FAKE.on('prefetch', lambda m, d: calls.append(m) or {})
         ydl = make_ydl(concurrent_fragment_downloads=4)
         from yt_dlp.downloader.fragment import FragmentFD
         called = {}
@@ -273,8 +366,8 @@ class DownloaderTests(unittest.TestCase):
             fd._orig_dl_and_append = orig
         self.assertEqual(called['n'], 1)
         self.assertEqual(ydl.params['concurrent_fragment_downloads'], 4)
-        self.assertEqual(prefetched['concurrency'], 4)
-        self.assertEqual([i['url'] for i in prefetched['items']], [f['url'] for f in frags])
+        self.assertEqual(calls[0]['concurrency'], 4)
+        self.assertEqual([i['url'] for i in calls[0]['items']], [f['url'] for f in frags])
 
 
 class FFmpegShimTests(unittest.TestCase):
@@ -319,6 +412,34 @@ class FFmpegShimTests(unittest.TestCase):
         self.assertIn('file:/work/in0.mp4', seen['args'])
         self.assertIn('file:/work/in1.m4a', seen['args'])
         self.assertEqual(seen['args'][-1], 'file:/work/out.mp4')
+
+    def test_concat_spec_files_are_mapped(self):
+        # PY-5: --sponsorblock-remove / --remove-chapters use the concat demuxer.
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        media = os.path.join(self.tmp, "it's [x].mp4")
+        open(media, 'wb').close()
+        out = os.path.join(self.tmp, 'o.temp.mp4')
+        spec = out + '.concat'
+        with open(spec, 'w') as f:
+            f.writelines(FFmpegPostProcessor._concat_spec([media, media], [{'inpoint': 1}, {'outpoint': 9}]))
+        seen = {}
+
+        def run(m, d):
+            seen.update(m)
+            mapped = next(i for i in m['inputs'] if i['name'].endswith('.concat'))
+            with open(mapped['path']) as f:
+                seen['spec'] = f.read()
+            return {'code': 0, 'stdout': '', 'stderr': ''}
+        FAKE.on('ffmpeg', run)
+        from yt_dlp.postprocessor import ffmpeg as ffpp
+        _, _, rc = ffpp.Popen.run(['ffmpeg', '-y', '-hide_banner', '-nostdin', '-f', 'concat', '-safe', '0', '-i', f'file:{spec}',
+                                   '-c', 'copy', f'file:{out}'], text=True, stdout=-1, stderr=-1, stdin=-1)
+        self.assertEqual(rc, 0)
+        self.assertEqual([i['path'] for i in seen['inputs'][:2]], [media, media])
+        self.assertIn("file 'file:/work/in0.mp4'", seen['spec'])
+        self.assertIn('inpoint 1', seen['spec'])
+        self.assertTrue(seen['args'][seen['args'].index('-i') + 1].endswith('.concat'))
+        self.assertFalse(os.path.exists(spec + '.wasm.concat'))  # temp spec cleaned up
 
     def test_ffprobe_maps_last_argument(self):
         f = os.path.join(self.tmp, 'x.mp4')
@@ -366,6 +487,13 @@ class CliTests(unittest.TestCase):
         self.assertEqual(cli._parse_argv('yt-dlp -f mp4 -N 10 https://youtu.be/x'), ['-f', 'mp4', '-N', '10', 'https://youtu.be/x'])
         self.assertEqual(cli._parse_argv("python3 -m yt_dlp -f 'bv*+ba' URL"), ['-f', 'bv*+ba', 'URL'])
         self.assertEqual(cli._parse_argv('-F URL'), ['-F', 'URL'])
+
+    def test_stdout_output_rejected(self):
+        # PY-8
+        reset()
+        self.assertEqual(cli.run('yt-dlp -o - https://example.com/a.mp4'), 2)
+        self.assertIs(sys.stdout, sys.__stdout__)
+        self.assertEqual(cli.run('yt-dlp -o "unbalanced https://x'), 2)
 
     def test_version_run_exit_code(self):
         reset()
