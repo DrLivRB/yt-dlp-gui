@@ -17,7 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const { chromium } = require('playwright');
+const playwright = require('playwright');
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.join(ROOT, 'tests', 'output');
@@ -28,6 +28,7 @@ const CMD = opt('cmd', 'yt-dlp -f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ');
 const PORT = Number(opt('port', 8790));
 const TIMEOUT = Number(opt('timeout', 300)) * 1000;
 const NO_BRIDGE = args.includes('--no-bridge');
+const BROWSER = opt('browser', 'chromium'); // chromium | firefox | webkit (must be installed for Playwright)
 const EMBEDDED = args.includes('--embedded'); // emulate an installed userscript
 const APP = `http://localhost:${PORT}/`;
 
@@ -51,7 +52,8 @@ async function waitForServer() {
 (async () => {
   await waitForServer();
   const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
-  const browser = await chromium.launch(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {});
+  const browser = await playwright[BROWSER].launch(proxy ? { proxy: { server: proxy, bypass: 'localhost,127.0.0.1' } } : {});
+  console.log(`browser: ${BROWSER} ${browser.version()}`);
   const ctx = await browser.newContext({ ignoreHTTPSErrors: !!proxy, acceptDownloads: true });
   await ctx.addInitScript(([ch, embedded]) => {
     if (location.hostname === 'localhost') {
@@ -95,6 +97,12 @@ async function waitForServer() {
     await popup.evaluate(src); // == clicking the bookmarklet
     await page.waitForSelector('#st-bridge.ok', { timeout: 15000 });
     console.log('bridge:', await page.textContent('#st-bridge span'));
+  }
+
+  const EVAL = opt('eval', null); // JS expression evaluated in the app page after the bridge connects
+  if (EVAL) {
+    console.log('eval:', JSON.stringify(await page.evaluate(EVAL)));
+    if (!args.includes('--cmd')) { await browser.close(); stop(); process.exit(0); }
   }
 
   const downloads = [];

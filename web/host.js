@@ -8,6 +8,14 @@ const FIRST_CHUNK = 1 << 20;   // bytes returned together with response headers
    yt-dlp's TV User-Agent. The player API call and all media still use the bridge. */
 const UA_DEPENDENT_PAGES = [/^https:\/\/www\.youtube\.com\/tv(?:[?#]|$)/];
 const MAX_STREAMS = 64;
+/* googlevideo redirects requests that reach the "wrong" cache node with a 302.
+   The 302 carries CORS headers, but after a cross-origin redirect the browser
+   sends the next hop with `Origin: null`, which googlevideo does not grant, so
+   fetch() fails. With `alr=yes` googlevideo answers 200 text/plain containing
+   the next URL instead (YouTube's own player does this); we re-request that URL
+   from the youtube.com origin. */
+const GOOGLEVIDEO_PLAYBACK = /^https:\/\/[a-z0-9-]+\.googlevideo\.com\/videoplayback\?/i;
+const MAX_GV_HOPS = 5;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -17,12 +25,30 @@ function headerValue(pairs, name) {
   return null;
 }
 
-/** fetch() decodes gzip/br itself but keeps the headers; make them truthful for yt-dlp. */
-function normalizeHeaders(res, method) {
+/** fetch() decodes gzip/br itself; make the headers yt-dlp sees describe the bytes it gets.
+ *  `complete` is the body length when the whole body is already buffered, else null. */
+function normalizeHeaders(res, method, complete) {
   const enc = headerValue(res.headers, 'content-encoding');
   let headers = res.headers;
-  if (enc && res.route !== 'proxy' && !/^identity$/i.test(enc)) {
+  if (res.route === 'proxy' || method === 'HEAD') return headers; // proxy already decoded
+  if (enc && !/^identity$/i.test(enc)) {
     headers = headers.filter(([k]) => !/^(content-encoding|content-length)$/i.test(k));
+  }
+  const len = headerValue(headers, 'content-length');
+  if (complete !== null && complete !== undefined) {
+    // Cross-origin responses can show Content-Length (CORS-safelisted) while hiding
+    // Content-Encoding, so the length may be the *compressed* size. We have the
+    // whole decoded body: state its real length.
+    if (len !== String(complete)) {
+      headers = headers.filter(([k]) => !/^content-length$/i.test(k));
+      headers.push(['Content-Length', String(complete)]);
+    }
+  } else if (len) {
+    // Still streaming: keep the length only where compression is implausible
+    // (media, byte ranges); otherwise drop it rather than risk a wrong value.
+    const ctype = (headerValue(headers, 'content-type') || '').toLowerCase();
+    const media = /^(video|audio)\/|octet-stream|mp2t|mp4|webm/.test(ctype);
+    if (!media && res.status !== 206) headers = headers.filter(([k]) => !/^content-length$/i.test(k));
   }
   return headers;
 }
@@ -43,6 +69,29 @@ export class Host {
     this.warned = new Set();
     this.ffmpeg = null; // set by app.js when ffmpeg.wasm is available
     this.stats = { bridge: 0, proxy: 0, direct: 0, bytes: 0 };
+    this.gvResolved = new Map(); // original googlevideo URL -> URL on the node that serves it
+  }
+
+  /** Bridge fetch for googlevideo media, following alr=yes hops (see GOOGLEVIDEO_PLAYBACK). */
+  async googlevideoFetch(req) {
+    const original = req.url;
+    let url = this.gvResolved.get(original) || original;
+    for (let hop = 0; hop <= MAX_GV_HOPS; hop++) {
+      const u = new URL(url);
+      if (!u.searchParams.has('alr')) u.searchParams.set('alr', 'yes');
+      const res = await this.bridge.fetch({ ...req, url: u.href });
+      const ctype = (headerValue(res.headers, 'content-type') || '').toLowerCase();
+      if (res.status !== 200 || !ctype.startsWith('text/plain')) {
+        if (url !== original) this.gvResolved.set(original, url);
+        return res;
+      }
+      const text = new TextDecoder().decode(await res.body.readAll()).trim();
+      if (!GOOGLEVIDEO_PLAYBACK.test(text)) {
+        throw new NetError(`googlevideo answered with text instead of media: ${text.slice(0, 120)}`, 'http');
+      }
+      url = text;
+    }
+    throw new NetError('googlevideo redirected too many times', 'http');
   }
 
   warnOnce(key, msg) {
@@ -65,7 +114,9 @@ export class Host {
       res = await proxyFetch(req, this.proxyURL);
     } else if (needsBridge(url)) {
       if (this.bridge.connected) {
-        res = await this.bridge.fetch(req);
+        res = (GOOGLEVIDEO_PLAYBACK.test(url) && (req.method || 'GET') === 'GET')
+          ? await this.googlevideoFetch(req)
+          : await this.bridge.fetch(req);
       } else if (!isMediaHost(url) && this.proxyEnabled) {
         this.warnOnce('yt-proxy', 'YouTube bridge not connected: YouTube pages/API go through the server proxy. ' +
           'Listing formats works, but the stream URLs will be locked to the server\'s IP and cannot be downloaded. ' +
@@ -125,6 +176,7 @@ export class Host {
     }
     if (res.body.error && !res.body.buffered) throw res.body.error;
     const first = res.body.take(FIRST_CHUNK);
+    const complete = res.body.done && !res.body.items.length && !res.body.error ? first.byteLength : null;
     let stream = null;
     if (!(res.body.done && !res.body.items.length)) {
       if (this.streams.size >= MAX_STREAMS) {
@@ -137,7 +189,7 @@ export class Host {
     }
     this.stats.bytes += first.byteLength;
     return {
-      meta: { status: res.status, statusText: res.statusText, url: res.url, headers: normalizeHeaders(res, meta.method), route: res.route, stream },
+      meta: { status: res.status, statusText: res.statusText, url: res.url, headers: normalizeHeaders(res, meta.method, complete), route: res.route, stream },
       data: first,
     };
   }
