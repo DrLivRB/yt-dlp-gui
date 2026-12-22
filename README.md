@@ -51,8 +51,32 @@ python3 server/serve.py --host 0.0.0.0 --port 8080 --trust-forwarded   # behind 
 python3 server/serve.py --no-proxy                                     # static only
 ```
 
+### GitHub Pages, and working without the server
+
+```sh
+python3 scripts/build_site.py       # web/ -> dist/, a static site that keeps itself in the browser
+```
+
+A built site stores all of its files (about 47 MB, ffmpeg.wasm included) in the
+visitor's browser on the first visit. The **offline copy** pill shows when that
+is done. After that, YouTube downloads need nothing from your server. Each later
+visit makes one small request, `sw.js`, to check for an update, and works without
+it if the server is down. Updates download only the changed files and take effect
+on the next visit.
+
+`.github/workflows/pages.yml` builds and publishes this on every push to `main`:
+
+1. In the repository, set **Settings -> Pages -> Source** to **GitHub Actions**.
+2. Push to `main`, or use **Actions -> Deploy to GitHub Pages -> Run workflow**.
+   Run it again whenever you want the newest yt-dlp release.
+
+Use a custom domain, or an account with no other Pages sites: all of
+`<user>.github.io` is one origin, and the bridge accepts requests from any page
+on the app's origin. Read [SHORTCOMINGS section 9](docs/SHORTCOMINGS.md#9-security-model)
+before making a site public.
+
 Hosting requirements:
-- The service-worker fallback needs HTTPS, or `localhost`.
+- The service worker (offline copy, and the sync fallback) needs HTTPS, or `localhost`.
 - No COOP/COEP headers are needed. Don't add `Cross-Origin-Opener-Policy`: it
   would cut the bridge tab's link to the app.
 
@@ -113,6 +137,7 @@ The end-to-end test needs Node and Playwright (`npm install && npx playwright in
 
 ```sh
 python3 -m unittest discover -s tests             # plugin unit tests (fake JS host, vendored yt-dlp)
+node tests/offline.mjs                            # built site (dist/): offline copy, server down, updates
 node tests/e2e.mjs                                # full browser run of the target command
 node tests/e2e.mjs --channel sw --embedded --cmd "yt-dlp -F https://youtu.be/dQw4w9WgXcQ"
 node tests/e2e.mjs --static-only                  # server with --no-proxy
@@ -133,11 +158,13 @@ web/net.js                    transports: bridge client, proxy, direct fetch
 web/host.js                   operations Python calls: http, -N range engine, prefetch, JS sandbox, sleep
 web/ffmpeg.js                 ffmpeg.wasm runner for yt-dlp's post-processors
 web/worker.js                 Pyodide worker (loads yt-dlp, JSPI / sync-XHR host calls)
-web/sw.js                     service worker for the sync-XHR fallback channel
+web/sw.js                     service worker: sync-XHR fallback channel, offline copy in built sites
 web/bridge.js                 the YouTube bridge (template for bookmarklet + userscript)
 web/py/ytdlp_web/             browser plugin for yt-dlp (no yt-dlp source is modified)
 server/serve.py               static host + capped proxy (stdlib only)
 scripts/vendor.sh             fetches/builds everything in web/vendor/
+scripts/build_site.py         web/ -> dist/: static site with the offline copy enabled
+.github/workflows/pages.yml   builds dist/ and publishes it to GitHub Pages
 tests/                        unit tests and the Chromium end-to-end test
 ```
 

@@ -1,0 +1,61 @@
+# Builds the static, offline-capable site and publishes it to GitHub Pages.
+#
+# One-time setup: repository Settings -> Pages -> Source: "GitHub Actions".
+# Run it by hand (Actions -> Deploy to GitHub Pages -> Run workflow) to pick up
+# a new yt-dlp release, or to build a specific version.
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ytdlp_ref:
+        description: yt-dlp tag, branch or commit (empty = latest release)
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14' # what the bundled Pyodide runs
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Fetch Pyodide, yt-dlp and ffmpeg.wasm
+        run: scripts/vendor.sh
+        env:
+          YTDLP_REF: ${{ inputs.ytdlp_ref }}
+      - name: Check the plugin against this yt-dlp
+        run: python3 -m unittest discover -s tests
+      - name: Build the site
+        run: python3 scripts/build_site.py
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

@@ -177,9 +177,63 @@ async function chooseChannel() {
   return 'sw';
 }
 
-async function setupServiceWorker(pageId) {
+async function registerServiceWorker() {
   const reg = await navigator.serviceWorker.register('sw.js', { scope: './' });
   await navigator.serviceWorker.ready;
+  return reg;
+}
+
+/** Send a message to a service worker and wait for its answer. */
+function askServiceWorker(sw, msg, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const ch = new MessageChannel();
+    const t = setTimeout(() => reject(new Error('the service worker did not answer')), timeoutMs);
+    ch.port1.onmessage = (ev) => { clearTimeout(t); ch.port1.close(); resolve(ev.data); };
+    sw.postMessage(msg, [ch.port2]);
+  });
+}
+
+/** A newer version of the site was stored during an earlier visit: switch to it
+ *  now, before anything runs. Resolves to true if the page is about to reload. */
+async function applySiteUpdate() {
+  if (!('serviceWorker' in navigator) || !navigator.serviceWorker.controller) return false;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration('./');
+    if (!reg || !reg.waiting || reg.scope !== BASE.href) return false;
+    const changed = new Promise((resolve) => {
+      navigator.serviceWorker.addEventListener('controllerchange', () => resolve(true), { once: true });
+      setTimeout(() => resolve(false), 5000);
+    });
+    const { activating } = await askServiceWorker(reg.waiting, { type: 'ytdlp-activate-update' }, 3000);
+    if (!activating || !(await changed)) return false; // another tab is open: next time
+    location.reload();
+    return true;
+  } catch { return false; }
+}
+
+/** Built sites only: keep every file in this browser so later visits need no server. */
+async function saveOfflineCopy() {
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    const reg = await registerServiceWorker();
+    for (;;) {
+      const r = await askServiceWorker(reg.active, { type: 'ytdlp-cache-next' }, 300000);
+      if (r.error) throw new Error(r.error);
+      if (!r.total) return; // running from the source tree: nothing is cached
+      $('#st-offline').hidden = false;
+      if (!r.left) break;
+      pill('#st-offline', `saving ${r.total - r.left}/${r.total}`);
+    }
+    pill('#st-offline', 'saved', 'ok');
+  } catch (e) {
+    $('#st-offline').hidden = false;
+    pill('#st-offline', 'incomplete', 'warn');
+    term.sys(`[offline] could not save the whole app in this browser (${e.message}); it will try again on the next visit`, 'warn');
+  }
+}
+
+async function setupServiceWorker(pageId) {
+  const reg = await registerServiceWorker();
   if (!navigator.serviceWorker.controller && reg.active) {
     // First visit or Shift+Reload: ask the active worker to claim this page.
     reg.active.postMessage({ type: 'ytdlp-claim' });
@@ -222,6 +276,7 @@ function onWorkerMessage(ev) {
       pill('#st-runtime', `yt-dlp ${m.ytdlp} · Python ${m.python}`, 'ok');
       term.sys(`[runtime] yt-dlp ${m.ytdlp} (${m.source}) on Python ${m.python} (Pyodide ${m.pyodide}) ready in ${(m.ms / 1000).toFixed(1)} s`);
       $('#run').disabled = false;
+      saveOfflineCopy();
       break;
     case 'host':
       host.handle(m.op, JSON.parse(m.meta || '{}'), m.data).then((out) => {
@@ -390,6 +445,7 @@ async function finishRun(code, files) {
 
 /* ------------------------------------------------------------ boot */
 async function main() {
+  if (await applySiteUpdate()) return;
   term.sys('yt-dlp-web: the real yt-dlp compiled for your browser. Type a command and press Run.');
   setupBridgeLinks().catch((e) => term.sys(`[bridge] ${e.message}`, 'err'));
 
@@ -420,7 +476,9 @@ async function main() {
   $('#stop').addEventListener('click', () => { host.interrupt = true; term.sys('[stop] stopping after the current request…', 'warn'); });
   document.querySelectorAll('.quick button').forEach((b) => b.addEventListener('click', () => { $('#cmd').value = b.dataset.cmd; }));
 
-  fetch(CONFIG.proxyURL, { cache: 'no-store' }).then((r) => r.json()).then((j) => {
+  const hasProxy = document.querySelector('meta[name="ytdlp-proxy"]')?.content !== 'none';
+  if (!hasProxy) pill('#st-proxy', 'none (static hosting)', 'warn');
+  else fetch(CONFIG.proxyURL, { cache: 'no-store' }).then((r) => r.json()).then((j) => {
     host.proxyEnabled = !!j.enabled;
     pill('#st-proxy', j.enabled ? `on (≤ ${(j.max_bytes / 1048576).toFixed(0)} MiB/resp, no media)` : 'off', j.enabled ? 'ok' : 'warn');
   }).catch(() => pill('#st-proxy', 'none (static hosting)', 'warn'));

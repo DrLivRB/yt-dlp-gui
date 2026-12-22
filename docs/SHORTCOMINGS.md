@@ -180,6 +180,18 @@ Consequences:
 - You can host **static only** (`--no-proxy`, or any static host). YouTube via
   the bridge still works fully (verified, byte-identical). Other sites then need
   CORS on their pages too.
+- **Offline copy** (sites built with `scripts/build_site.py`). Verified in Chromium
+  and Firefox with `tests/offline.mjs`: after the first visit only `sw.js` is
+  requested, and the app, yt-dlp and ffmpeg.wasm start with the server down.
+  - That one `sw.js` request per visit is the browser's own update check and
+    can't be turned off.
+  - The browser may delete the copy: when the user clears site data, when disk
+    space is short, or (Safari, not tested) after a period without visits. The
+    next visit then downloads it again.
+  - A visit that finds an update still runs the old version; the next one runs
+    the new version, unless another tab of the app is open.
+  - After an update, Firefox may show the old `style.css` until the host's
+    `max-age` from the first visit runs out (10 minutes on GitHub Pages).
 
 ## 9. Security model
 
