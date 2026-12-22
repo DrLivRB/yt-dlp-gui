@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yt-dlp-web — how it works &amp; limitations</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>yt-dlp<span>-web</span></h1>
+  <p class="tag"><a href="./">← back to the app</a></p>
+</header>
+<main>
+  <section class="card">
+    <h2>What this is</h2>
+    <p>The unmodified yt-dlp release runs in a Web Worker as WebAssembly (Pyodide). A small plugin gives it a browser network
+      stack, runs YouTube's JavaScript challenges with the browser's own engine, does <code>-N</code> parallel downloads in the page,
+      and runs ffmpeg.wasm for merges and conversions. Video bytes go from the site to your browser; this server never carries them.</p>
+  </section>
+  <section class="card">
+    <h2>Why YouTube needs the bridge</h2>
+    <ul>
+      <li>YouTube's video servers only let <code>https://www.youtube.com</code> read their responses (CORS).</li>
+      <li>YouTube's API refuses requests from any other site.</li>
+      <li>Stream links only work from the IP address that requested them, so a server can't fetch them for you without relaying the video.</li>
+    </ul>
+    <p>The bridge (a bookmarklet in a <code>youtube.com/robots.txt</code> tab, or a userscript in a hidden frame) makes exactly the
+      requests yt-dlp asks for, from YouTube's own origin and your own IP, and passes the results to this page. It only talks to this
+      site and only fetches YouTube/Google hosts. It sends no YouTube cookies unless you tick "use my login" in the bridge tab.</p>
+  </section>
+  <section class="card">
+    <h2>Main limitations</h2>
+    <ul>
+      <li>YouTube downloads need the bridge. Without it you can still list formats and metadata.</li>
+      <li>Downloads live in this tab's memory: roughly 1–2&nbsp;GB in practice. Save them before reloading.</li>
+      <li>A web page can't set <code>User-Agent</code>, <code>Cookie</code> or <code>Referer</code>; sites that need those on media requests fail.</li>
+      <li>Other sites' media must allow cross-origin reads (CORS). The server's proxy only fetches pages and APIs (≤&nbsp;8&nbsp;MiB, never media).</li>
+      <li>No live streams, <code>--download-sections</code>, <code>--exec</code>, external downloaders, <code>--cookies-from-browser</code> or <code>-U</code>.</li>
+      <li>ffmpeg.wasm is FFmpeg 5.1.4, single-threaded: fine for merges and audio extraction, slow for video re-encoding.</li>
+      <li>Tested on Chromium. Firefox and Safari are untested; they would use the service-worker channel, which needs HTTPS.</li>
+    </ul>
+    <p>The full list, with reasons and measurements, is in <code>docs/SHORTCOMINGS.md</code> and <code>docs/HOW-IT-WORKS.md</code> in the repository.</p>
+  </section>
+</main>
+</body>
+</html>

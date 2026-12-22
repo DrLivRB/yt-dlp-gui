@@ -1,0 +1,14 @@
+{
+  "name": "yt-dlp-web",
+  "private": true,
+  "description": "The real yt-dlp, running in the browser (Pyodide) — test tooling only; the app itself is static files",
+  "scripts": {
+    "vendor": "scripts/vendor.sh",
+    "serve": "python3 server/serve.py",
+    "test": "python3 -m unittest discover -s tests",
+    "e2e": "node tests/e2e.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.50.0"
+  }
+}

@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yt-dlp-web</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23c00'/%3E%3Cpath d='M6 4.5v7l5.5-3.5z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>yt-dlp<span>-web</span></h1>
+  <p class="tag">The real <a href="https://github.com/yt-dlp/yt-dlp" target="_blank" rel="noopener">yt-dlp</a>, running in your browser (Python compiled to WebAssembly). Downloads go straight from the site to you.</p>
+</header>
+
+<main>
+  <section id="status-row" aria-live="polite">
+    <div class="pill" id="st-runtime"><b>runtime</b> <span>loading…</span></div>
+    <div class="pill" id="st-bridge"><b>YouTube bridge</b> <span>not connected</span></div>
+    <div class="pill" id="st-proxy"><b>proxy</b> <span>checking…</span></div>
+    <div class="pill" id="st-channel"><b>sync</b> <span>–</span></div>
+  </section>
+
+  <section id="bridge-setup" class="card">
+    <h2>YouTube needs the bridge</h2>
+    <p>YouTube only lets <code>www.youtube.com</code> read its video servers, and its stream links only work from the IP address that requested them.
+      The bridge is a small bookmarklet that runs in a YouTube tab in <em>your</em> browser and relays yt-dlp's requests to this page. The video never passes through any server.</p>
+    <ol>
+      <li>Drag this to your bookmarks bar: <a id="bookmarklet" class="bookmarklet" href="#" title="Drag me to your bookmarks bar">yt-dlp bridge</a>
+        <small>(or <a id="userscript" href="#" download="ytdlp-web-bridge.user.js">install the userscript</a>, or <button type="button" id="copy-bookmarklet" class="linklike">copy it</button>)</small></li>
+      <li><button type="button" id="open-bridge">Open YouTube bridge tab</button> — opens <code>https://www.youtube.com/robots.txt</code>.</li>
+      <li>In that tab, click the <b>yt-dlp bridge</b> bookmark. This page turns green when connected. Keep that tab open.</li>
+    </ol>
+    <p class="hint">Other sites don't need the bridge: their pages go through this server's small, capped proxy and the media itself is fetched directly by your browser where the site allows it.</p>
+  </section>
+
+  <section id="console" class="card">
+    <form id="cmd-form" autocomplete="off">
+      <label for="cmd" class="prompt">$</label>
+      <input id="cmd" name="cmd" spellcheck="false" value="yt-dlp -f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ" aria-label="yt-dlp command line">
+      <button id="run" type="submit" disabled>Run</button>
+      <button id="stop" type="button" disabled title="Stop after the current request">Stop</button>
+    </form>
+    <div class="quick">
+      <button type="button" data-cmd="yt-dlp -F https://youtu.be/dQw4w9WgXcQ">-F (list formats)</button>
+      <button type="button" data-cmd="yt-dlp -f mp4 -N 10 https://youtu.be/dQw4w9WgXcQ">-f mp4 -N 10</button>
+      <button type="button" data-cmd="yt-dlp -f 'bv*[height<=720]+ba' -N 10 https://youtu.be/dQw4w9WgXcQ">best ≤720p + audio (merge)</button>
+      <button type="button" data-cmd="yt-dlp -x --audio-format mp3 https://youtu.be/dQw4w9WgXcQ">audio → mp3</button>
+      <button type="button" data-cmd="yt-dlp -v --version">-v --version</button>
+    </div>
+    <pre id="out" tabindex="0" aria-label="yt-dlp output"></pre>
+  </section>
+
+  <section id="files" class="card">
+    <h2>Files <small id="files-note"></small></h2>
+    <ul id="file-list"><li class="empty">Nothing downloaded yet.</li></ul>
+    <label class="opt"><input type="checkbox" id="auto-save" checked> Save to my computer automatically when a download finishes</label>
+    <label class="opt">Upload a file for yt-dlp to read (cookies.txt, a batch file, a config): <input type="file" id="upload" multiple>
+      <small>It appears as <code>/uploads/&lt;name&gt;</code>, e.g. <code>--cookies /uploads/cookies.txt</code> or <code>-a /uploads/urls.txt</code>.</small></label>
+  </section>
+
+  <details class="card" id="settings">
+    <summary>Settings</summary>
+    <label class="opt">Network route for non-YouTube pages
+      <select id="route-pages">
+        <option value="proxy">server proxy (capped, no media)</option>
+        <option value="direct">direct from browser (needs CORS)</option>
+      </select>
+    </label>
+    <label class="opt"><input type="checkbox" id="share-login"> Let yt-dlp use my YouTube login via the bridge (also tick the box in the bridge tab)</label>
+    <label class="opt"><input type="checkbox" id="embed-bridge"> Auto-connect with the userscript (loads youtube.com/robots.txt in a hidden frame; needs the userscript installed)</label>
+    <label class="opt">yt-dlp version
+      <select id="ytdlp-source">
+        <option value="bundled">bundled with this site</option>
+        <option value="pypi">latest release from PyPI</option>
+        <option value="nightly">latest nightly from PyPI</option>
+      </select>
+      <small>PyPI downloads are checked against PyPI's published sha256. Use this when YouTube changes break the bundled copy.</small>
+    </label>
+    <label class="opt">Sync channel
+      <select id="channel-pref">
+        <option value="auto">auto</option>
+        <option value="jspi">JSPI (WebAssembly stack switching)</option>
+        <option value="sw">Service-worker synchronous XHR</option>
+      </select>
+    </label>
+    <p class="hint">Files live in this tab's memory (roughly 1–2&nbsp;GB in practice) until you save them. Reloading the page discards them.</p>
+  </details>
+</main>
+
+<footer>
+  <p>yt-dlp is released under the Unlicense; this page runs an unmodified release plus a small browser plugin. <a href="docs.html">How it works &amp; limitations</a>.</p>
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
